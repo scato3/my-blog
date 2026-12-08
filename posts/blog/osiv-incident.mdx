@@ -1,0 +1,376 @@
+---
+title: OSIV를 다시 켰더니 INSERT가 Reader DB로 갔다
+date: 2026-12-08
+description: Hibernate Session과 커넥션의 생명주기를 따라가 본 기록. OSIV와 DataSource 라우팅이 만나면 무슨 일이 생기는가.
+thumbnailUrl: /posts/thumbnail/Java.png
+---
+
+![](/posts/thumbnail/Java.png)
+
+## OSIV를 다시 켰더니 INSERT가 Reader DB로 갔다
+
+원인을 한 줄로 적으면 이렇다.
+
+> OSIV가 켜진 상태에서 writer/reader 구분이 제대로 되지 않았다.
+
+틀린 말은 아니다. 그런데 이 한 줄로는 아무것도 설명되지 않는다. 왜 OSIV가 켜져 있으면 라우팅이 깨질까? 애초에 OSIV는 왜 켜져 있었고, 왜 껐고, 왜 다시 켰을까? 꺼져 있을 때는 왜 다른 곳이 깨졌을까?
+
+"왜"를 하나씩 따라가다 보니 지연 로딩, 프록시, Hibernate Session, ThreadLocal, 커넥션 풀, DataSource 라우팅까지 줄줄이 엮여 나왔다. 이 글은 그 줄을 끝까지 따라가 본 기록이다.
+
+> OSIV는 영속성 컨텍스트의 수명을 요청 전체로 늘린다.
+>
+> <strong>끄면 LAZY가 터지고, 켜면 커넥션과 라우팅이 묶인다.</strong>
+
+<h3 className="text-center">
+  Spring ORM 7.0.5 · Hibernate 7.2.4 소스와 직접 만든 실험 프로젝트를 기준으로 정리했다.
+</h3>
+
+## 무슨 일이 있었나
+
+처음엔 OSIV가 켜져 있었고 DB는 writer 하나만 쓰고 있었다. 지연 로딩이 컨트롤러까지 새어 나가는 게 마음에 걸려서 OSIV를 껐고, 같은 배포에서 writer/reader 라우팅도 함께 넣었다.
+
+얼마 뒤 한 API에서 에러가 났고, OSIV를 끈 영향이라고 판단했다. 급한 대로 OSIV를 다시 켰다.
+
+그런데 이번에는 다른 API에서 버그가 났다. <strong>INSERT</strong>가 writer가 아니라 reader DB로 나가면서 실패한 것이다. 결국 reader 설정을 writer로 돌려놓고 나서야 정상으로 돌아왔다.
+
+우리는 OSIV를 다시 켜면서 "원래대로 되돌렸다"고 생각했다. 하지만 되돌린 건 OSIV 하나였고, 라우팅은 그대로 남아 있었다. <strong>OSIV ON + 라우팅은 한 번도 돌려본 적 없는 새로운 조합</strong>이었다.
+
+돌이켜 보면 OSIV 자체도, 라우팅 자체도 버그가 아니었다. OSIV ON + writer 단일 DB는 몇 년 동안 멀쩡했고, OSIV OFF + 라우팅도 문제가 없었다. <strong>OSIV가 커넥션을 요청 끝까지 붙잡고, 라우터는 커넥션을 얻을 때 DB를 고른다.</strong> 이 둘이 만나자 읽기에서 고른 reader 커넥션이 뒤따르는 쓰기에까지 그대로 쓰였다.
+
+이제 "왜"를 하나씩 풀어보자.
+
+## 1. 영속성 컨텍스트와 지연 로딩
+
+JPA에서 엔티티를 조회하면 그 엔티티는 **영속성 컨텍스트**(EntityManager, Hibernate에서는 Session)에 묶인다. 연관 관계를 <strong>FetchType.LAZY</strong>로 두면 연관 엔티티는 바로 조회되지 않고, 대신 **프록시 객체**가 자리를 채운다.
+
+```kotlin
+@Entity
+class Tag(
+    @Id val id: Long,
+    @ManyToOne(fetch = FetchType.LAZY)
+    val item: Item, // 진짜 Item이 아니라 Item을 상속한 프록시
+)
+```
+
+일반적인 설정에서 이 프록시는 Hibernate가 런타임에 바이트코드로 만들어낸 <strong>Item</strong>의 하위 클래스다. [리플렉션 글](/blog/reflection)에서 "JPA 엔티티는 <strong>final</strong>이면 안 된다"고 했던 게 바로 이 이유다. 서브클래스 기반 프록시는 상속할 수 없으면 만들 수 없다. 실험에서도 <strong>final</strong> 엔티티에 걸린 LAZY 연관은 조회 직후 이미 초기화돼 있었다. LAZY로 선언했는데 조용히 즉시 로딩으로 바뀐 것이다.
+
+프록시의 getter를 처음 부르면 진짜 데이터를 가져온다. 모든 getter가 초기화를 일으키는 건 아니다. 식별자를 읽는 것처럼 초기화 없이 답할 수 있는 접근도 있다. 초기화가 필요할 때 핵심 조건은 **프록시에 연결된 Session이 아직 유효한가**다.
+
+```java
+// AbstractLazyInitializer.java:163–185
+public final void initialize() {
+  if (!initialized) {
+    if (allowLoadOutsideTransaction) permissiveInitialization();
+    else if (session == null)
+      throw new LazyInitializationException("... - no session");
+    else if (!session.isOpenOrWaitingForAutoClose())
+      throw new LazyInitializationException(
+        "Could not initialize proxy [" + entityName + "#" + id
+        + "] - the owning session was closed");
+    else {
+      target = session.immediateLoad(entityName, id);
+      initialized = true;
+    }
+  }
+}
+```
+
+<strong>allowLoadOutsideTransaction</strong>은 <strong>enable_lazy_load_no_trans</strong> 같은 특수 설정을 켰을 때의 분기라서, 기본 설정에서는 아래 Session 검사로 내려간다. 그리고 그 검사 어디에도 "트랜잭션이 있는가"는 없다. <strong>기본 설정에서는 Session이 살아 있다면 트랜잭션 밖에서도 지연 로딩이 가능하다.</strong> 이 한 줄이 OSIV 이야기의 출발점이다.
+
+## 2. 그래서 OSIV가 생겼다
+
+트랜잭션이 끝나면 보통 Session도 닫힌다. 그 뒤에 컨트롤러나 Jackson 직렬화에서 LAZY 필드에 접근하면 <strong>LazyInitializationException</strong>이 터진다.
+
+**OSIV(Open Session In View)**는 이 문제를 가장 단순하게 푼다. Session을 요청이 끝날 때까지 열어두는 것이다. 그러면 뷰에서도, 직렬화 중에도 LAZY 로딩이 된다.
+
+그리고 Spring Boot에서는 이게 **기본값이 ON**이다. 따로 설정하지 않으면 켜져 있고, 기동할 때 경고 로그 한 줄만 남긴다. 우리 서비스에서 OSIV가 켜져 있던 이유도 거창하지 않았다. 아무도 끄지 않았기 때문이다.
+
+## 3. Session은 누구의 것인가
+
+OSIV ON과 OFF의 차이는 결국 **Session을 누가 열고 누가 닫느냐**, 즉 소유권이다. 코드를 따라가 보면 모든 컴포넌트가 <strong>TransactionSynchronizationManager</strong>의 ThreadLocal 맵에서 같은 키(EntityManagerFactory) 하나를 두고 자리를 다툰다.
+
+**요청 진입.** OSIV ON이면 인터셉터가 EntityManager를 만들어 현재 스레드에 바인딩한다. OFF면 이 인터셉터 자체가 등록되지 않는다.
+
+```java
+// OpenEntityManagerInViewInterceptor.java:71–99
+public void preHandle(WebRequest request) {
+  if (TransactionSynchronizationManager.hasResource(emf)) { ... }
+  else {
+    EntityManager em = createEntityManager();
+    EntityManagerHolder emHolder = new EntityManagerHolder(em);
+    TransactionSynchronizationManager.bindResource(emf, emHolder);
+  }
+}
+```
+
+**@Transactional 시작.** 이미 바인딩된 게 있으면 빌려 쓰고, 없으면 새로 만든다. 결과를 가르는 건 <strong>newEntityManagerHolder</strong> 플래그 하나다.
+
+```java
+// JpaTransactionManager.java — doGetTransaction / doBegin
+EntityManagerHolder emHolder = getResource(emf);
+if (emHolder != null)
+  txObject.setEntityManagerHolder(emHolder, false); // 남이 연 것. 빌려 쓴다
+
+if (!txObject.hasEntityManagerHolder() || ...) {
+  EntityManager newEm = createEntityManagerForTransaction();
+  txObject.setEntityManagerHolder(new EntityManagerHolder(newEm), true); // 내가 열었다
+}
+```
+
+**커밋 후 정리.** 내가 연 것만 닫는다.
+
+```java
+// JpaTransactionManager.java:610–647
+protected void doCleanupAfterCompletion(Object transaction) {
+  if (txObject.isNewEntityManagerHolder()) {
+    unbindResourceIfPossible(emf);
+    txObject.getEntityManagerHolder().closeAll();
+  } else {
+    logger.debug("Not closing pre-bound JPA EntityManager after transaction");
+  }
+}
+```
+
+OFF면 트랜잭션이 연 Session이니 트랜잭션이 닫고, 이 순간 조회한 엔티티는 전부 detached가 된다. ON이면 남이 연 Session이니 닫지 않는다. Session은 요청이 끝날 때 인터셉터의 <strong>afterCompletion</strong>에서야 닫힌다.
+
+| 구간 | OSIV ON: Session | OSIV OFF: Session |
+|---|---|---|
+| preHandle ~ Controller | 열림 | 없음 |
+| @Transactional 안 | 열림 (빌려 씀) | 열림 (직접 엶) |
+| 커밋 후 Controller · 직렬화 | **열림** | 닫힘 |
+| afterCompletion 후 | 닫힘 | 닫힘 |
+
+## 4. OSIV를 끄자 LAZY가 터졌다
+
+OSIV를 끄면 트랜잭션 밖에서 LAZY 필드를 건드리던 코드는 예외를 던질 수 있는 코드가 된다. 컨트롤러에서 <strong>tag.item.name</strong>에 접근하거나, 엔티티를 그대로 응답으로 반환해서 Jackson이 getter를 부르는 경우다.
+
+실험에서 같은 코드를 OSIV OFF로 돌리면 500이 났고, 원인은 <strong>Could not initialize proxy [lab.osiv.Item#101] - no session</strong>이었다. OSIV ON에서는 같은 코드가 200으로 성공했다. 트랜잭션 밖에서 SELECT가 한 번 더 나갔지만, SQL 로그를 따로 보지 않으면 알아채기 어렵다.
+
+이 버그는 테스트로도 잘 잡히지 않는다. 테스트 메서드에 <strong>@Transactional</strong>이 붙어 있으면 테스트 트랜잭션이 Session을 열어두기 때문에, 같은 버그가 있어도 테스트는 통과한다. 배포하고 한동안 문제가 안 보였던 것도 버그가 없어서가 아니었다. 그 API를 아무도 호출하지 않았을 뿐이다.
+
+## 5. JDBC 커넥션의 생명주기
+
+Session의 수명은 3장에서 봤다. 그럼 커넥션은 언제 잡히고 언제 반납될까?
+
+Spring의 <strong>HibernateJpaVendorAdapter</strong>는 커넥션 처리 모드를 <strong>DELAYED_ACQUISITION_AND_HOLD</strong>로 설정한다. Session을 연다고 바로 커넥션을 잡지는 않고 **필요해질 때 잡으며(DELAYED_ACQUISITION)**, 한 번 잡은 커넥션은 Session이 닫힐 때까지 **들고 있는다(HOLD)**.
+
+여기서 "필요해질 때"가 꼭 첫 SQL을 실행하는 순간은 아니다. JPA 트랜잭션을 시작하면 Hibernate가 auto-commit을 끄기 위해 물리 커넥션을 가져오고, Spring도 readOnly나 격리 수준을 적용하려고 커넥션에 손을 댄다. 그래서 대개 <strong>@Transactional</strong>이 시작되는 시점에 이미 커넥션이 잡힌다. 물리 커넥션 획득을 정말로 첫 SQL까지 미루고 싶다면 DataSource를 <strong>LazyConnectionDataSourceProxy</strong>로 감싸야 한다.
+
+HOLD의 의미는 Session의 수명에 따라 달라진다. OSIV OFF에서는 Session이 트랜잭션과 함께 닫히니 커넥션도 트랜잭션이 끝날 때 반납된다. OSIV ON에서는 Session이 요청 전체만큼 사니, 커넥션도 처음 잡힌 순간부터 응답이 끝날 때까지 붙잡힌다.
+
+커넥션 풀 입장에서 보면 부담이 크다. Tomcat의 기본 스레드 수는 200개고 HikariCP의 기본 풀 크기는 10개다. 커밋 이후 컨트롤러에서 외부 API를 2초 동안 기다리면, 그 2초 동안 커넥션 하나가 아무 일도 안 하면서 묶여 있다. 이런 요청이 동시에 몰리면 풀이 바닥나고, 나머지 요청은 <strong>connectionTimeout</strong>(기본 30초)까지 커넥션을 기다리다 실패할 수 있다.
+
+## 6. 라우터는 쿼리가 아니라 커넥션을 고른다
+
+writer/reader 라우팅은 보통 <strong>AbstractRoutingDataSource</strong>로 구현한다.
+
+```kotlin
+override fun determineCurrentLookupKey(): Any {
+    val active = isActualTransactionActive()
+    val readOnly = isCurrentTransactionReadOnly()
+    return if (readOnly || !active) "reader" else "writer"
+}
+```
+
+이 메서드는 쿼리마다 호출되지 않는다. <strong>AbstractRoutingDataSource</strong>에 커넥션 획득 요청(<strong>getConnection()</strong>)이 들어올 때마다 호출되어 대상 DB를 정한다. **라우터가 고르는 건 쿼리의 목적지가 아니라 커넥션이다.**
+
+그러니 라우터가 몇 번 불리느냐는 커넥션을 몇 번 새로 얻느냐에 달려 있다. 5장의 커넥션 생명주기와 합치면 그림이 완성된다.
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>OSIV ON + HOLD</div>
+<div style={{display: "grid", gridTemplateColumns: "80px repeat(5, 1fr)", gap: "6px 4px"}}>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>요청 진입</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>readOnly 조회</div>
+  <div style={{gridColumn: "4", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>트랜잭션 사이</div>
+  <div style={{gridColumn: "5", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>쓰기 (INSERT)</div>
+  <div style={{gridColumn: "6", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>응답 완료</div>
+  <div style={{gridColumn: "1", gridRow: "2", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>Session</div>
+  <div style={{gridColumn: "2 / 7", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "2"}}>OSIV 인터셉터가 열고 응답 후에 닫음</div>
+  <div style={{gridColumn: "1", gridRow: "3", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>트랜잭션</div>
+  <div style={{gridColumn: "3 / 4", background: "#d97706", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "3"}}>readOnly</div>
+  <div style={{gridColumn: "5 / 6", background: "#d97706", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "3"}}>쓰기</div>
+  <div style={{gridColumn: "1", gridRow: "4", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>커넥션</div>
+  <div style={{gridColumn: "3 / 7", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "4"}}>● 라우터 → reader, 요청 끝까지 보유 · INSERT도 여기로</div>
+</div>
+</div>
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>OSIV OFF</div>
+<div style={{display: "grid", gridTemplateColumns: "80px repeat(5, 1fr)", gap: "6px 4px"}}>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>요청 진입</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>readOnly 조회</div>
+  <div style={{gridColumn: "4", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>트랜잭션 사이</div>
+  <div style={{gridColumn: "5", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>쓰기 (INSERT)</div>
+  <div style={{gridColumn: "6", gridRow: "1", fontSize: "11px", opacity: 0.7, textAlign: "center"}}>응답 완료</div>
+  <div style={{gridColumn: "1", gridRow: "2", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>Session</div>
+  <div style={{gridColumn: "3 / 4", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "2"}}>트랜잭션이 엶·닫음</div>
+  <div style={{gridColumn: "5 / 6", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "2"}}>트랜잭션이 엶·닫음</div>
+  <div style={{gridColumn: "1", gridRow: "3", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>트랜잭션</div>
+  <div style={{gridColumn: "3 / 4", background: "#d97706", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "3"}}>readOnly</div>
+  <div style={{gridColumn: "5 / 6", background: "#d97706", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "3"}}>쓰기</div>
+  <div style={{gridColumn: "1", gridRow: "4", fontSize: "12px", fontWeight: 600, alignSelf: "center"}}>커넥션</div>
+  <div style={{gridColumn: "3 / 4", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "4"}}>● reader → 반납</div>
+  <div style={{gridColumn: "5 / 6", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "2px 6px", fontSize: "12px", whiteSpace: "nowrap", overflow: "hidden", gridRow: "4"}}>● writer → 반납</div>
+</div>
+</div>
+
+<p style={{fontSize: "13px", opacity: 0.7}}>본문의 "readOnly 읽기 → 쓰기" 순서를 기준으로 한 개념도. ●는 라우터가 호출된 지점이다. 실제 커넥션 획득 시점과 유지 시간은 설정에 따라 달라진다.</p>
+
+OSIV ON에서 한 요청이 "readOnly 읽기 → 쓰기"를 차례로 하면 이렇게 된다.
+
+1. 요청 진입. 인터셉터가 Session을 연다. 커넥션은 아직 없다.
+2. readOnly 트랜잭션 시작. 이때 커넥션을 처음 얻고, 라우터는 <strong>reader</strong>를 고른다.
+3. readOnly 트랜잭션이 끝난다. Session은 OSIV 소유라서 닫히지 않고, HOLD 모드라서 **reader 커넥션도 반납되지 않는다.**
+4. <strong>@Transactional</strong> 쓰기 시작. Session도 커넥션도 이미 있으니 새로 얻지 않는다. 따라서 **라우터가 다시 불리지 않는다.**
+5. <strong>INSERT</strong>가 reader 커넥션으로 나간다.
+
+운영의 reader가 진짜 read-only replica라면 MySQL은 <strong>--read-only</strong> 오류를 내며 INSERT를 거부한다. 우리가 본 것도 reader 노드에서 INSERT가 실패하는 에러였다.
+
+## 7. 재현과 반증
+
+가설이 맞는지 확인하려고 실험 프로젝트를 만들었다. writer와 reader로 쓸 H2 인메모리 DB를 두 개 띄우고, 엔드포인트 하나가 "읽기 → <strong>@Transactional</strong> 쓰기"를 차례로 호출하게 했다. OSIV 인터셉터가 동작하도록 테스트는 <strong>RANDOM_PORT</strong>로 서버를 띄워 실제 HTTP 요청을 보낸다. 요청이 끝나면 두 DB의 행 수를 세서 쓰기가 어디로 갔는지 판정하고, 라우터가 반환한 키도 순서대로 기록한다.
+
+```kotlin
+@GetMapping("/readonly-then-write")
+fun readOnlyThenWrite() {
+    readService.count()          // readOnly = true
+    writeService.save("...")     // @Transactional
+}
+
+@SpringBootTest(
+    webEnvironment = RANDOM_PORT,
+    properties = ["spring.jpa.open-in-view=true"],
+)
+class OsivOnActualTest : PinnedCases()
+
+// 출력
+// [/readonly-then-write] routing=[reader] writerRows=0 readerRows=1
+```
+
+| 설정 | 앞선 읽기 | 라우터 호출 | INSERT된 DB |
+|---|---|---|---|
+| ON | 트랜잭션 없음 | [reader] | **reader** |
+| ON | readOnly | [reader] | **reader** |
+| ON | 없음 (쓰기만) | [writer] | writer |
+| ON | readOnly 후 REQUIRES_NEW로 쓰기 | [reader] | **reader** |
+| ON + RELEASE_AFTER_TRANSACTION | 트랜잭션 없음 / readOnly | [reader, writer] | writer |
+| OFF | 트랜잭션 없음 | [reader, writer] | writer |
+| OFF | readOnly | [reader, writer] | writer |
+
+6장의 그림과 그대로 맞아떨어진다. 몇 가지 우회책도 함께 확인했다.
+
+**REQUIRES_NEW는 효과가 없었다.** <strong>REQUIRES_NEW</strong>는 진행 중인 트랜잭션이 있을 때 그걸 suspend하는 기능이다. OSIV가 바인딩한 EntityManager는 트랜잭션이 아니라서 suspend할 대상이 없고, 같은 EntityManager와 같은 커넥션이 그대로 쓰였다.
+
+**RELEASE_AFTER_TRANSACTION은 효과가 있었다.** <strong>hibernate.connection.handling_mode=DELAYED_ACQUISITION_AND_RELEASE_AFTER_TRANSACTION</strong>으로 트랜잭션마다 커넥션을 반납하게 하면, 다음 트랜잭션이 새 커넥션을 얻으면서 라우터가 다시 판단한다. 다만 이 모드에서는 <strong>HibernateJpaDialect</strong>가 커넥션에 readOnly와 격리 수준을 적용하지 않는다. 그래서 <strong>LazyConnectionDataSourceProxy</strong>의 <strong>setReadOnlyDataSource</strong> 방식은 동작하지 않을 것으로 보인다(소스 기준이고, 실험으로는 확인하지 않았다).
+
+## 8. 라우팅 규칙이 고칠 수 있는 범위
+
+라우팅 규칙은 크게 두 가지다.
+
+- **규칙 A**: <strong>readOnly || !active</strong>면 reader. 트랜잭션이 없어도 reader로 보낸다.
+- **규칙 B**: readOnly일 때만 reader. 트랜잭션이 없으면 기본값인 writer로 보낸다.
+
+우리 코드는 기본값이 writer였으니 규칙 B에 가까웠다. 그런데도 버그가 났다. 요청 패턴을 두 가지로 나눠보면 이유가 보인다.
+
+**요청 ①: 트랜잭션 없이 읽기 → 쓰기** (컨트롤러에서 바로 조회하거나 LAZY 로딩)
+
+| 설정 | 첫 커넥션 | 쓰기 | 결과 |
+|---|---|---|---|
+| 규칙 A + OSIV ON | reader (요청 끝까지 보유) | reader | **잘못 씀** |
+| 규칙 B + OSIV ON | writer (요청 끝까지 보유) | writer | 정상 |
+| 규칙 A + OSIV OFF | reader (바로 반납) | writer | 정상 |
+| 규칙 B + OSIV OFF | writer (바로 반납) | writer | 정상 |
+
+**요청 ②: readOnly 읽기 → 쓰기** (서비스 두 개를 차례로 호출)
+
+| 설정 | 첫 커넥션 | 쓰기 | 결과 |
+|---|---|---|---|
+| 규칙 A 또는 B + OSIV ON | reader (요청 끝까지 보유) | reader | **잘못 씀** |
+| 규칙 A + OSIV ON + RELEASE_AFTER_TRANSACTION | reader (트랜잭션 끝에 반납) | writer | 정상 |
+| 규칙 A 또는 B + OSIV OFF | reader (트랜잭션 끝에 반납) | writer | 정상 |
+
+규칙 B는 요청 ①만 고친다. 요청 ②는 라우팅 규칙과 상관없이 **첫 커넥션이 고정되는 문제**라서, OSIV를 끄거나 트랜잭션마다 커넥션을 반납하게 해야 고쳐진다. 이번 버그는 요청 ②였다.
+
+## 9. 그래서 어떻게 하기로 했나
+
+목표는 코드만 보고 **"쿼리가 언제 나가나, 어느 DB로 가나, Session은 언제 닫히나"**에 답할 수 있게 하는 것이다.
+
+### 코딩 규칙
+
+- **R1. OSIV를 끈다.** <strong>spring.jpa.open-in-view: false</strong>를 명시한다. Session의 수명이 트랜잭션의 수명과 같아진다.
+- **R2. 유스케이스 하나 = 서비스 메서드 하나 = 트랜잭션 하나.** 컨트롤러는 그 메서드를 한 번 호출하고 DTO를 받는다. DTO 변환은 트랜잭션 안에서 끝내고, 엔티티는 서비스 밖으로 나가지 않는다.
+- **R3. 라우팅은 readOnly로만 정한다.** 트랜잭션이 없으면 writer로 간다. 쓰기 유스케이스 안의 읽기는 쓰기 트랜잭션 하나로 묶는다. 쓰기 직후의 조회를 readOnly로 분리하면 replica 지연 때문에 방금 쓴 데이터가 안 보일 수 있다.
+- **R4. 로딩을 쿼리에 드러낸다.** 연관은 모두 LAZY로 두고, 필요한 것은 fetch join, <strong>@EntityGraph</strong>, projection으로 읽는다. 엔티티는 <strong>final</strong>이 아니어야 한다.
+- **R5. 경계를 넘을 때는 ID만 넘긴다.** 다른 트랜잭션, <strong>@Async</strong>, 이벤트 리스너 모두 해당한다. 같은 클래스 안의 자기 호출에는 <strong>@Transactional</strong>이 적용되지 않는다는 것도 잊지 않는다.
+- **R6. 트랜잭션은 짧게.** 외부 API 호출은 트랜잭션 밖에서 한다.
+
+Spring 6.1.2 이상이라면 라우터 클래스를 직접 만들 필요도 없다.
+
+```kotlin
+@Bean
+@Primary
+fun dataSource(writer: DataSource, reader: DataSource): DataSource =
+    LazyConnectionDataSourceProxy(writer).apply {
+        setReadOnlyDataSource(reader) // readOnly 표시가 있을 때만 reader
+    }
+```
+
+라우터를 직접 쓴다면 <strong>isCurrentTransactionReadOnly()</strong>만 보고, <strong>LazyConnectionDataSourceProxy</strong>로 감싸는 편이 안전하다. 5장에서 본 것처럼 커넥션은 트랜잭션 시작 중에 잡힐 수 있는데, readOnly 플래그는 doBegin 다음에야 등록되기 때문이다.
+
+### 규칙은 사람이 아니라 CI가 지키게
+
+규칙을 문서로만 남기면 언젠가 누군가 어긴다. 그래서 위반을 기계가 잡게 했다. 다섯 가지 모두 실험에서 실제로 위반을 잡아냈다. 다만 각 장치가 무엇을 보장하고 무엇을 보장하지 못하는지는 분명히 해두는 게 좋다.
+
+| 장치 | 방법 | 잡는 것 | 못 잡는 것 |
+|---|---|---|---|
+| G1 설정 검사 | 기동 시 <strong>open-in-view</strong>가 명시적으로 false인지 확인 | OSIV가 켜지거나 설정이 빠진 채 배포되는 것 | 코드가 엔티티를 서비스 밖으로 내보내는 것 |
+| G2 트랜잭션 밖 SQL 감지 | Hibernate <strong>StatementInspector</strong>에서 트랜잭션이 없으면 예외 | 컨트롤러의 LAZY 로딩, 트랜잭션 없는 조회 | JdbcTemplate이나 직접 실행한 JDBC SQL, 트랜잭션 경계가 잘못 그어진 경우 |
+| G3 reader 쓰기 차단 | reader DataSource를 감싸 변경 SQL이 오면 예외 | 고정된 reader 커넥션으로 가는 INSERT·UPDATE·DELETE | 접두어 검사로는 CTE, 주석으로 시작하는 SQL, DDL, 프로시저 호출을 놓칠 수 있음 |
+| G4 쿼리 수 상한 | <strong>generate_statistics</strong>로 API 테스트의 쿼리 수 검사 | LAZY 반복으로 생기는 N+1 | 병렬 테스트에서는 다른 테스트의 쿼리가 섞일 수 있음 |
+| G5 final 엔티티 검사 | 메타모델의 엔티티 중 <strong>final</strong> 클래스가 있는지 검사 | <strong>final</strong> 엔티티 클래스 | <strong>final</strong> 메서드는 검사 범위를 넓혀야 잡힘 |
+
+```kotlin
+// G2: 트랜잭션 밖에서 SQL이 나가면 테스트를 실패시킨다
+class TxRequiredStatementInspector : StatementInspector {
+    override fun inspect(sql: String): String {
+        check(isActualTransactionActive()) { "SQL outside a transaction: $sql" }
+        return sql
+    }
+}
+```
+
+**G2는 Hibernate를 거치는 SQL만 본다.** 트랜잭션이 있다는 사실이 트랜잭션 경계가 올바르다는 뜻도 아니다. 그래서 G2는 R2를 대신하지 못하고, R2를 어겼을 때 흔히 나타나는 증상 하나를 잡는 장치로 봐야 한다.
+
+**G3는 조기 감지용이고, 실제 차단은 DB가 해야 한다.** 애플리케이션에서 SQL 문자열을 검사하는 방식은 어떻게 짜도 빈틈이 생긴다. 진짜 쓰기 차단은 reader 계정의 DB 권한과 replica의 <strong>super_read_only</strong> 같은 설정으로 보장하고, G3는 "reader로 쓰기가 가려 했다"는 사실을 테스트와 로그에서 빨리 알아채는 용도로 둔다.
+
+**G4는 테스트 격리가 같이 가야 한다.** Hibernate Statistics는 SessionFactory 단위로 집계된다. 테스트를 병렬로 돌리면 다른 테스트의 쿼리가 섞여서 숫자가 흔들린다. 쿼리 수를 검사하는 테스트는 시작 전에 통계를 <strong>clear()</strong>하고, JUnit의 <strong>@Isolated</strong>로 병렬 실행에서 빼는 식으로 격리한다. 스레드 단위로 세고 싶다면 DataSource 프록시로 직접 세는 방법도 있다.
+
+### 테스트도 운영과 같은 길로
+
+장치가 효과를 내려면 테스트가 운영과 같은 길을 지나가야 한다.
+
+- API 테스트는 <strong>@Transactional</strong> 없이, <strong>RANDOM_PORT</strong>로 띄운 서버에 HTTP로 호출한다.
+- 리포지토리 테스트는 <strong>flush()</strong>와 <strong>clear()</strong>를 한 뒤 조회한다.
+- G2와 G3는 테스트 프로파일에서만 예외를 던지게 하고, 운영에서는 로그와 메트릭만 남긴다.
+
+## 10. 부득이하게 OSIV를 켜야 한다면
+
+서버 렌더링 화면처럼 뷰에서 LAZY 탐색이 꼭 필요한 경우도 있다. 그때는 R2~R6을 그대로 지키고 다음을 더한다.
+
+- 읽기/쓰기 라우팅을 쓴다면 <strong>RELEASE_AFTER_TRANSACTION</strong>으로 트랜잭션마다 커넥션을 반납하게 한다.
+- <strong>REQUIRES_NEW</strong>로 우회하지 않는다. 바깥 트랜잭션이 없으면 효과가 없고, 있으면 커넥션을 두 개 동시에 잡는다.
+- DB 접근 뒤에는 느린 작업을 하지 않는다. Hikari 풀의 대기(pending) 수를 모니터링한다.
+- 트랜잭션 밖에서 엔티티를 수정하지 않는다. Session이 열려 있어서 엔티티가 여전히 managed 상태고, 같은 요청에서 다음 트랜잭션이 커밋할 때 같이 flush될 수 있다.
+- <strong>open-in-view: true</strong>를 명시한다. 켠 것이 의도라는 걸 남긴다.
+
+## 마무리
+
+이번 일에서 가장 크게 배운 건 기술적인 내용보다 이것이었다.
+
+<strong>설정 하나를 되돌리는 건 원래 상태로 되돌리는 게 아니다.</strong>
+
+OSIV와 라우팅은 같은 배포에 들어갔고, 서로 강하게 묶여 있었다. OSIV만 되돌리자 한 번도 존재한 적 없는 조합이 만들어졌다. 롤백을 하려면 "원래 조합"으로 돌아가야 했다. 그리고 그 조합이 무엇인지 알려면, 두 설정이 같은 Session과 같은 커넥션을 두고 어떻게 얽히는지 알아야 했다.
+
+OSIV는 편하다. 컨트롤러에서 LAZY 필드를 건드려도 대부분 그냥 동작한다. 하지만 그 편리함은 <strong>Session과 커넥션의 수명을 코드에서 보이지 않는 곳으로 옮긴 대가</strong>였다. 쿼리가 언제 나가는지, 커넥션을 누가 들고 있는지, 라우터가 언제 불리는지 코드만 봐서는 알기 어려워진다.
+
+리플렉션 글에서 "마법처럼 보이는 코드일수록 그 마법이 무엇에 기대고 있는지 들여다봐야 한다"고 썼다. OSIV가 딱 그런 마법이었다. 이번에는 버그를 겪고 나서야 들여다봤다.

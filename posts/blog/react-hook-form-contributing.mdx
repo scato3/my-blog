@@ -115,7 +115,7 @@ _state.mount =
   (!_options.shouldUnregister && !isEmptyObject(values)); // 이 조건 추가
 ```
 
-해결책은 간단합니다. 기존 조건에 `(!_options.shouldUnregister && !isEmptyObject(values))` 조건을 추가했습니다.
+해결책은 간단합니다. 기존 조건에 <strong>(!_options.shouldUnregister &amp;&amp; !isEmptyObject(values))</strong> 조건을 추가했습니다.
 
 이 조건은 "필드 등록을 해제하지 않으면서 값이 비어있지 않은 경우"를 의미합니다. <strong>reset()</strong>으로 값을 설정하면 <strong>values</strong>가 비어있지 않게 되므로, <strong>\_state.mount</strong>가 <strong>true</strong>로 설정되어 <strong>watch()</strong>가 올바른 값을 반환하게 됩니다.
 

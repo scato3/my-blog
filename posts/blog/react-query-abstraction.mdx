@@ -93,12 +93,12 @@ export const invalidateAAAQueries = (queryClient: QueryClient) => {
 
 ### 1. 타입 안전성
 
-- `QueryKeys` 타입을 통해 사용 가능한 쿼리키를 명시적으로 정의
+- <strong>QueryKeys</strong> 타입을 통해 사용 가능한 쿼리키를 명시적으로 정의
 - 잘못된 쿼리키 사용 시 타입 에러로 즉시 감지 가능
 
 ### 2. 옵션 중앙화
 
-- invalidateQueries 옵션을 `InvalidateQueries` 함수에서 한 번만 정의
+- invalidateQueries 옵션을 <strong>InvalidateQueries</strong> 함수에서 한 번만 정의
 - 옵션 변경이 필요할 경우 한 곳만 수정하면 됨
 
 ### 3. 선언적 사용
@@ -112,7 +112,7 @@ const handleUpdate = () => {
 
 ### 4. 확장성
 
-- 새로운 쿼리키가 필요한 경우 `QueryKeys` 타입만 확장하면 됨
+- 새로운 쿼리키가 필요한 경우 <strong>QueryKeys</strong> 타입만 확장하면 됨
 - 다른 도메인의 쿼리들도 같은 패턴으로 쉽게 구현 가능
 
 ```typescript

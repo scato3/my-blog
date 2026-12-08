@@ -47,9 +47,9 @@ JSXOpeningElement: 일반적인 요소로 이로 시작했으면 JSXClosingEleme
 
 JSXClosingElement: JSXOpeningElement가 종료됐음을 알리는 요소로, 반드시 JSXOpeningElement와 쌍으로 사용돼야 합니다.
 
-JSXSelfClosingElement: 요소가 시작되고, 스스로 종료되는 형태를 의미합니다. `<script />`와 동일한 모습을 띠고 있어 내부적으로 자식을 포함할 수 없는 형태를 의미합니다.
+JSXSelfClosingElement: 요소가 시작되고, 스스로 종료되는 형태를 의미합니다. <strong>&lt;script /&gt;</strong>와 동일한 모습을 띠고 있어 내부적으로 자식을 포함할 수 없는 형태를 의미합니다.
 
-JSXFragment: 아무런 요소가 없는 형태로 JSXSelfClosingElement 형태를 띨 수는 없습니다 `</>`는 불가능합니다. `<></>`는 가능합니다.
+JSXFragment: 아무런 요소가 없는 형태로 JSXSelfClosingElement 형태를 띨 수는 없습니다 <strong>&lt;/&gt;</strong>는 불가능합니다. <strong>&lt;&gt;&lt;/&gt;</strong>는 가능합니다.
 
 🖍️ 요소명은 대문자로 시작해야하는 것 아니었나?
 
@@ -69,7 +69,7 @@ export function App() {
 
 JSXElementName: JSXElement의 요소 이름으로 쓸 수 있는 것을 의미합니다.
 
-- JSXIdentifier: JSX 내부에서 사용할 수 있는 식별자를 의미합니다. `<$></$>` `<_></_>` 도 가능하지만 $ \_ 외의 다른 특수문자로는 시작할 수 없습니다.
+- JSXIdentifier: JSX 내부에서 사용할 수 있는 식별자를 의미합니다. <strong>&lt;$&gt;&lt;/$&gt;</strong> <strong>&lt;_&gt;&lt;/_&gt;</strong> 도 가능하지만 $ \_ 외의 다른 특수문자로는 시작할 수 없습니다.
 
 - JSNamespaceName: JSXIdentifier:JSXIdentifier의 조합, 즉 :을 통해 서로 다른 식별자를 이어주는 것도 하나의 식별자로 취급됩니다.
 
@@ -399,7 +399,7 @@ export default function Home() {
 
 클래스 컴포넌트는 props를 항상 this로부터 가져오기 때문에 props는 **mutable**입니다. 따라서 render 메서드를 비롯한 리액트의 생명주기 메서드가 **최신 props 값을 항상 참조**할 수 있습니다.
 
-반면, 함수형 컴포넌트는 props가 **클로저로 캡처**되기 때문에, `setTimeout`이 실행될 때 **타이머가 설정된 시점의 props 값**을 사용합니다.
+반면, 함수형 컴포넌트는 props가 **클로저로 캡처**되기 때문에, <strong>setTimeout</strong>이 실행될 때 **타이머가 설정된 시점의 props 값**을 사용합니다.
 
 이는 불변의 값처럼 동작하며, 따라서 변경된 후의 props 값이 아니라 **타이머 설정 당시의 값**이 출력됩니다.
 

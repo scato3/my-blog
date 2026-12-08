@@ -1,6 +1,7 @@
 import { defineDocumentType, makeSource } from "contentlayer/source-files";
 import rehypeCodeTitles from "rehype-code-titles";
 import rehypePrettyCode from "rehype-pretty-code";
+import remarkGfm from "remark-gfm";
 
 export const Blog = defineDocumentType(() => ({
   name: "Blog",
@@ -24,6 +25,7 @@ export default makeSource({
   contentDirPath: "posts",
   documentTypes: [Blog],
   mdx: {
+    remarkPlugins: [remarkGfm],
     rehypePlugins: [
       rehypeCodeTitles,
       [

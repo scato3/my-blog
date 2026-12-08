@@ -235,9 +235,9 @@ function App() {
 
 ### document.createElement(vNode.type)의 의미
 
-- `vNode.type`은 우리가 만들고 싶은 HTML 요소의 태그 이름입니다.
-- 예를 들어 `vNode.type`이 'div'면 `<div></div>`, 'p'면 `<p>` 요소를 생성합니다.
-- `document.createElement()`는 브라우저 내장 API로, 실제 DOM 요소를 생성합니다.
+- <strong>vNode.type</strong>은 우리가 만들고 싶은 HTML 요소의 태그 이름입니다.
+- 예를 들어 <strong>vNode.type</strong>이 'div'면 <strong>&lt;div&gt;&lt;/div&gt;</strong>, 'p'면 <strong>&lt;p&gt;</strong> 요소를 생성합니다.
+- <strong>document.createElement()</strong>는 브라우저 내장 API로, 실제 DOM 요소를 생성합니다.
 
 예시:
 
@@ -277,7 +277,7 @@ export function createElement(type, props, ...children) {
 
 이 함수는 다음과 같이 동작합니다:
 
-1. JSX가 변환될 때 `createElement('div', { className: 'container' }, child1, child2)`와 같은 형태로 호출됩니다.
+1. JSX가 변환될 때 <strong>createElement('div', &#123; className: 'container' &#125;, child1, child2)</strong>와 같은 형태로 호출됩니다.
 2. 중첩된 배열을 평탄화하고 null/undefined 값을 제거합니다.
 3. Virtual DOM 노드 객체를 생성하여 반환합니다.
 
@@ -343,11 +343,11 @@ export function useState(initialValue) {
 
 주요 특징:
 
-1. **컴포넌트별 상태 관리**: 각 컴포넌트의 상태를 `states` 객체에 독립적으로 저장
-2. **훅 순서 보장**: `stateIndex`를 통해 훅 호출 순서 추적
-3. **함수형 업데이트**: `setState`에서 함수를 전달받아 이전 상태 기반 업데이트 지원
+1. **컴포넌트별 상태 관리**: 각 컴포넌트의 상태를 <strong>states</strong> 객체에 독립적으로 저장
+2. **훅 순서 보장**: <strong>stateIndex</strong>를 통해 훅 호출 순서 추적
+3. **함수형 업데이트**: <strong>setState</strong>에서 함수를 전달받아 이전 상태 기반 업데이트 지원
 4. **불필요한 리렌더링 방지**: 상태 값이 실제로 변경된 경우에만 업데이트 수행
-5. **비동기 업데이트 큐**: `queueUpdate()`를 통한 효율적인 리렌더링 처리
+5. **비동기 업데이트 큐**: <strong>queueUpdate()</strong>를 통한 효율적인 리렌더링 처리
 
 ### 4. 사이드 이펙트 처리 (useEffect)
 
@@ -416,7 +416,7 @@ export function useEffect(callback, dependencies) {
 
 1. **의존성 배열 비교**: 이전 의존성과 현재 의존성을 비교하여 이펙트 실행 여부 결정
 2. **클린업 함수 관리**: 이전 이펙트의 클린업 함수를 저장하고 적절한 시점에 실행
-3. **비동기 실행**: `setTimeout`을 사용하여 렌더링 완료 후 이펙트 실행
+3. **비동기 실행**: <strong>setTimeout</strong>을 사용하여 렌더링 완료 후 이펙트 실행
 4. **에러 처리**: 이펙트와 클린업 함수 실행 시 발생할 수 있는 오류 처리
 5. **컴포넌트별 이펙트 관리**: 각 컴포넌트의 이펙트를 독립적으로 관리
 

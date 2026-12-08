@@ -204,7 +204,7 @@ export default function RootLayout({
 
 ### App Routing
 
-App Router에서는 각 경로마다 `error.tsx` 파일을 추가하여 해당 경로에서 발생하는 에러를 처리할 수 있습니다. Root에 존재하는 `error.tsx`는 애플리케이션 전체에서 발생하는 에러를 처리합니다.
+App Router에서는 각 경로마다 <strong>error.tsx</strong> 파일을 추가하여 해당 경로에서 발생하는 에러를 처리할 수 있습니다. Root에 존재하는 <strong>error.tsx</strong>는 애플리케이션 전체에서 발생하는 에러를 처리합니다.
 
 <strong>pages/404.tsx</strong>
 
@@ -212,7 +212,7 @@ App Router에서는 각 경로마다 `error.tsx` 파일을 추가하여 해당 �
 
 ### App Routing
 
-`not-found.tsx`를 통해 404 페이지를 정의할 수 있습니다.
+<strong>not-found.tsx</strong>를 통해 404 페이지를 정의할 수 있습니다.
 
 <strong>pages/500.tsx</strong>
 
@@ -220,7 +220,7 @@ App Router에서는 각 경로마다 `error.tsx` 파일을 추가하여 해당 �
 
 ### App Routing
 
-`500.tsx`대신 `error.tsx`를 사용하여 500에러를 처리합니다.
+<strong>500.tsx</strong>대신 <strong>error.tsx</strong>를 사용하여 500에러를 처리합니다.
 
 <strong>pages/index.tsx</strong>
 
@@ -350,13 +350,13 @@ export const getServerSideProps = () => {
 
 콘솔 문구가 실행한 서버에서 기록되며, window가 undefined기 때문에 '서버'라는 문제가 기록될 것입니다.
 
-`next/link`는 Next.js에서 제공하는 라우팅 컴포넌트이며 `<a/>` 태그와 비슷한 동작을 합니다. a태그는 잠시 깜빡인 이후에 페이지 라우팅을 하지만 후자는 매끄럽게 전환을 합니다.
+<strong>next/link</strong>는 Next.js에서 제공하는 라우팅 컴포넌트이며 <strong>&lt;a/&gt;</strong> 태그와 비슷한 동작을 합니다. a태그는 잠시 깜빡인 이후에 페이지 라우팅을 하지만 후자는 매끄럽게 전환을 합니다.
 
 a태그는 서버에서 렌더링을 수행하고 클라이언트에서도 hydrate하는 과정에서 한번 더 실행됩니다.
 
 next/link로 이동하는 경우 SSR이 아닌 클라이언트에서 필요한 자바스크립트만 불러온 뒤 라우팅하는 클라이언트 라우팅/렌더링 방식으로 작동합니다. Next.js는 서버 사이드 렌더링의 장점 즉 사용자가 최초 페이지를 빠르게 볼 수 있게끔 제공한다는 점과 SPA의 장점인 자연스러운 라우팅이라는 두 가지 장점을 모두 살리기 위해 이처럼 작동합니다.
 
-- `a`태그 대신 `Link`를 사용합니다.
+- <strong>a</strong>태그 대신 <strong>Link</strong>를 사용합니다.
 - window.location.push 대신 router.push를 사용합니다.
 
 ### Hydration이란?
@@ -371,7 +371,7 @@ SSR된 HTML을 클라이언트에서 다시 활성화 하는 과정을 Hydration
 - 클라이언트 측에서 React는 서버가 보낸 HTML 구조와 동일한 구조의 React 컴포넌트 트리를 클라이언트에서 다시 한 번 생성합니다.
 - 클라이언트에서 React는 처음부터 빈 상태에서 React 컴포넌트를 다시 렌더링하고 서버에서 제공된 HTML과 비교하여 차이점을 찾습니다.
 
-- 클라이언트에서 React는 서버에서 렌더링된 HTML과 클라이언트에서 렌더링된 React 컴포넌트 트리를 비교합니다. 이 과정을 `Reconciliation(조정)`이라고 부릅니다.
+- 클라이언트에서 React는 서버에서 렌더링된 HTML과 클라이언트에서 렌더링된 React 컴포넌트 트리를 비교합니다. 이 과정을 <strong>Reconciliation(조정)</strong>이라고 부릅니다.
 
 - 만약 서버에서 생성된 HTML과 클라이언트에서 생성된 React 트리 사이에 차이가 있다면, React는 그 차이를 찾아서 클라이언트 측에서 재조정합니다. 이 과정에서 일부 DOM 요소가 재생성되거나 업데이트될 수 있습니다.
 
@@ -381,7 +381,7 @@ SSR된 HTML을 클라이언트에서 다시 활성화 하는 과정을 Hydration
 
 ### App Routing
 
-`getServerSideProps` 없이 자동으로 SSR로 렌더링이 되기 때문에 서버에 로그가 남게 됩니다.
+<strong>getServerSideProps</strong> 없이 자동으로 SSR로 렌더링이 되기 때문에 서버에 로그가 남게 됩니다.
 
 <strong>/pages/api/hello.ts</strong>
 
@@ -408,7 +408,7 @@ export default function handler(
 
 #### getStaticPaths, getStaticProps
 
-이 두 함수는 어떠한 페이지를 게시판과 같이 정적으로 결정된 페이지를 보여주고자 할 때 사용되는 함수입니다. 예를 들어 `/pages/post/[id]`와 같은 페이지에 있고 두 함수를 사용했다고 가정하겠습니다.
+이 두 함수는 어떠한 페이지를 게시판과 같이 정적으로 결정된 페이지를 보여주고자 할 때 사용되는 함수입니다. 예를 들어 <strong>/pages/post/[id]</strong>와 같은 페이지에 있고 두 함수를 사용했다고 가정하겠습니다.
 
 ```ts
 import { getStaticPaths, GetStaticProps } from "next";
@@ -436,7 +436,7 @@ export default function Post({ post: { post: Post } }) {
 
 getStaticPaths는 접근 가능한 주소를 정의하는 함수입니다. 이 페이지는 /post/1, /post/2만 접근 가능합니다. 이 외으 페이지는 404를 반환합니다.
 
-getStaticProps는 정의한 페이지를 기준으로 해당 페이지로 요청이 왔을 때 제공할 props를 반환하는 함수입니다. 예제에서는 id가 각각 1과 2로 제한돼 있기 때문에 fetchPost(1), fetchPost(2)를 기준으로 각각 함수의 응답 결과를 변수로 가져와 props의 `{post}`로 반환하게 됩니다.
+getStaticProps는 정의한 페이지를 기준으로 해당 페이지로 요청이 왔을 때 제공할 props를 반환하는 함수입니다. 예제에서는 id가 각각 1과 2로 제한돼 있기 때문에 fetchPost(1), fetchPost(2)를 기준으로 각각 함수의 응답 결과를 변수로 가져와 props의 <strong>&#123;post&#125;</strong>로 반환하게 됩니다.
 
 Post는 앞서 getStaticProps가 반환한 post를 렌더링하는 역할을 합니다.
 
