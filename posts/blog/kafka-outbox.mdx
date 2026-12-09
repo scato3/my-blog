@@ -1,0 +1,398 @@
+---
+title: Kafka와 Outbox — 결제 이벤트를 '확실히' 보낸다는 것
+date: 2026-12-09
+description: 결제 승인 이벤트 하나를 커밋부터 컨슈머 처리, DLT까지 따라가며 어디서 사라지고 어디서 두 번 처리되는지, Outbox가 그중 무엇을 막고 무엇을 남기는지 정리한다.
+thumbnailUrl: /posts/thumbnail/Kafka.png
+---
+
+![](/posts/thumbnail/Kafka.png)
+
+## Kafka와 Outbox — 결제 이벤트를 '확실히' 보낸다는 것
+
+결제가 승인되면 원장은 금액을 기록하고, 정산은 가맹점에 줄 돈을 계산하고, 알림은 고객에게 푸시를 보내고, 이상거래 탐지는 패턴을 본다. 처음에는 승인 API 안에서 이들을 차례로 부른다. 붙는 곳이 늘어날수록 승인 응답이 느려지고 알림 서버가 죽었는데 승인이 실패하는 일도 생긴다. 그쯤 되면 승인 이벤트를 Kafka에 올리고 필요한 쪽이 가져가게 바꾸자는 이야기가 나온다.
+
+이 글은 승인 이벤트 하나를 끝까지 따라간다. 결제 DB에 커밋되는 순간부터 Kafka에 쓰이고, 원장 컨슈머가 읽어 처리하고, 실패하면 DLT로 빠졌다가 다시 들어오기까지. 구간마다 이벤트가 사라지거나 두 번 처리될 수 있는 지점이 있다. Outbox는 그중 첫 구간을 막는 방법이고 나머지 구간은 Outbox와 상관없이 따로 챙겨야 한다.
+
+> 동기 호출에서는 "불렀다"와 "처리됐다"가 거의 같은 말이었다. 메시지를 사이에 두면 둘이 갈라진다.
+
+## 1. 동기 호출에서 출발한다
+
+동기 호출은 생각보다 많은 걸 공짜로 준다. 원장 반영이 실패하면 승인도 실패시키고 사용자에게 에러를 돌려줄 수 있다. 흐름이 코드 한 곳에 보이고 문제가 생기면 로그 한 줄기만 따라가면 된다.
+
+그렇다고 원자성까지 주지는 않는다. 결제 서비스와 원장 서비스는 서로 다른 프로세스이고 서로 다른 DB를 쓴다. 원장 서비스가 커밋까지 끝냈는데 응답이 네트워크에서 사라지면 이렇게 된다.
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>동기 호출에서 응답이 사라질 때</div>
+<div style={{display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px 8px"}}>
+  <div style={{gridColumn: "1", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>결제 서비스</div>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>원장 서비스</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>원장 DB</div>
+  <div style={{gridColumn: "1", gridRow: "2", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>1. 원장 반영 요청</div>
+  <div style={{gridColumn: "3", gridRow: "3", background: "#16a34a", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>2. 원장 INSERT · 커밋 성공</div>
+  <div style={{gridColumn: "2", gridRow: "4", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>3. 응답이 네트워크에서 유실</div>
+  <div style={{gridColumn: "1", gridRow: "5", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>4. 타임아웃 → 실패로 판단 · 승인 취소</div>
+  <div style={{gridColumn: "3", gridRow: "6", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>5. 원장에는 기록이 남아 있다</div>
+</div>
+<p style={{fontSize: "13px", opacity: 0.7, marginTop: "0.5rem"}}>결제 서비스는 실패로 처리했지만 원장에는 기록이 남았다.</p>
+</div>
+
+응답이 200이면 들어간 게 맞다. 하지만 응답이 실패라고 해서 안 들어갔다고 말할 수는 없다. 타임아웃이면 실패했는지조차 모르는 상태다. 동기 호출에도 재시도용 멱등성 키, 타임아웃 뒤의 상태 조회, 부분 실패를 되돌리는 보상 트랜잭션이 필요할 수 있다. 서비스 경계를 넘는 순간 생기는 문제라서 Kafka로 옮겨도 없어지지 않고 모양만 바뀐다.
+
+동기 호출을 떠나게 만드는 건 보통 다른 이유다. 알림 서버 장애가 결제 승인 실패로 번지고, 원장 50ms, 정산 80ms, 알림 120ms가 승인 응답 시간에 그대로 더해진다. 새 소비자가 생길 때마다 승인 코드를 고쳐야 한다. 원장은 성공했는데 정산이 실패했을 때 원장을 되돌릴지 정산만 다시 할지도 호출하는 쪽이 정해야 한다.
+
+Kafka를 사이에 두면 승인 서비스는 승인됐다는 사실만 기록하고 누가 읽는지 신경 쓰지 않는다. 원장이 죽어 있어도 승인은 성공하고 원장은 살아나서 밀린 것부터 읽는다. 트래픽이 몰려도 컨슈머는 자기 속도로 처리하고 원장과 정산과 알림은 각자의 컨슈머 그룹으로 같은 이벤트를 따로 읽는다. 메시지는 읽어도 지워지지 않으니 보존 기간 안이라면 오프셋을 되돌려 다시 읽을 수도 있다.
+
+잃는 것도 있다. 승인 직후 결제 내역 화면에 원장 데이터가 아직 없을 수 있다. 동기 호출의 실패는 응답으로 돌아오지만 비동기 처리의 실패는 누군가 들여다봐야 보인다. 메시지는 두 번 올 수 있고 설계를 잘못하면 순서가 바뀐다. 브로커, 토픽, 파티션, 스키마, 모니터링도 새로 관리해야 한다. 아래에서 따라갈 구간들은 대부분 이 대가를 어떻게 치르느냐에 관한 이야기다.
+
+## 2. 첫 구간: 커밋과 발행 사이
+
+가장 먼저 떠오르는 코드는 이렇다.
+
+```kotlin
+@Transactional
+fun approve(command: ApproveCommand) {
+    val payment = paymentRepository.save(Payment.approve(command))
+    kafkaTemplate.send("payment-approved", payment.id, PaymentApproved.from(payment))
+}
+```
+
+결제 승인은 DB에 쓰고 이벤트는 Kafka에 쓰는데, 두 저장소를 묶는 트랜잭션이 없다. 흔히 dual write 문제라고 부른다. 이 코드는 두 방향으로 깨진다.
+
+하나는 send가 성공하고 커밋이 실패하는 경우다. <strong>send()</strong>는 트랜잭션 안에서 호출됐지만 Kafka는 DB 트랜잭션을 모른다. 이벤트는 이미 나갔는데 DB는 롤백되고, 원장에는 존재하지 않는 승인이 기록된다. 다른 하나는 커밋은 됐는데 send가 실패하는 경우다. 브로커가 잠깐 응답하지 않았거나, 비동기 전송이 실패했는데 아무도 결과를 확인하지 않았다.
+
+보통은 발행을 커밋 뒤로 미룬다.
+
+```kotlin
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+fun on(event: PaymentApproved) {
+    kafkaTemplate.send("payment-approved", event.paymentId, event)
+}
+```
+
+롤백된 승인이 발행되는 문제는 이걸로 사라진다. 하지만 커밋과 발행 사이 몇 밀리초 동안 프로세스가 죽으면 이벤트는 그대로 사라진다.
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>커밋 직후 서버가 죽을 때</div>
+<div style={{display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "6px 8px"}}>
+  <div style={{gridColumn: "1", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>결제 서비스</div>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>결제 DB</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>Kafka</div>
+  <div style={{gridColumn: "4", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>원장 서비스</div>
+  <div style={{gridColumn: "1", gridRow: "2", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>1. 승인 처리 · 트랜잭션 시작</div>
+  <div style={{gridColumn: "2", gridRow: "3", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>2. 승인 INSERT</div>
+  <div style={{gridColumn: "2", gridRow: "4", background: "#16a34a", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>3. 커밋 완료</div>
+  <div style={{gridColumn: "1", gridRow: "5", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>4. 배포로 프로세스 종료 (send 전)</div>
+  <div style={{gridColumn: "3", gridRow: "6", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>5. 이벤트 없음</div>
+  <div style={{gridColumn: "4", gridRow: "7", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>6. 승인 사실을 모른다</div>
+</div>
+<p style={{fontSize: "13px", opacity: 0.7, marginTop: "0.5rem"}}>결제 DB에는 승인이 있고 원장에는 없다. 에러 로그도 남지 않는다.</p>
+</div>
+
+몇 밀리초 사이에 죽을 일이 얼마나 있겠나 싶지만, 하루에 배포를 몇 번 하고 파드가 수십 개라면 일어난다. 흔적이 없어서 더 곤란하다. 에러 로그도 없고 DLT에도 없으니 대사를 돌려야 드러난다.
+
+Kafka 트랜잭션으로 해결할 수 있을 것 같지만 Kafka 트랜잭션은 여러 토픽에 대한 쓰기와 오프셋 커밋까지만 묶어준다. 외부 DB의 커밋과는 묶이지 않는다. 예전의 <strong>ChainedKafkaTransactionManager</strong>처럼 두 트랜잭션을 차례로 커밋하는 방식은 두 커밋 사이의 틈을 줄일 뿐 없애지는 못한다.
+
+### Outbox
+
+발상은 단순하다. 두 저장소에 쓰지 말고 하나에만 쓴다. 승인 데이터를 쓰는 같은 DB, 같은 트랜잭션 안에서 보낼 이벤트를 outbox 테이블에 함께 넣는다. 커밋되면 둘 다 있고, 롤백되면 둘 다 없다. Kafka로 보내는 일은 별도의 릴레이가 outbox 테이블을 읽어서 맡는다.
+
+```sql
+CREATE TABLE outbox_event (
+    id                BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event_id          CHAR(36)     NOT NULL,   -- 컨슈머 멱등 처리에 쓸 고유 ID
+    aggregate_type    VARCHAR(50)  NOT NULL,   -- PAYMENT
+    aggregate_id      VARCHAR(64)  NOT NULL,   -- Kafka 메시지 키
+    aggregate_version BIGINT       NOT NULL,   -- 같은 결제 안에서의 순번
+    event_type        VARCHAR(100) NOT NULL,   -- PaymentApproved
+    payload           JSON         NOT NULL,
+    status            VARCHAR(20)  NOT NULL,   -- PENDING, SENT, FAILED
+    retry_count       INT          NOT NULL DEFAULT 0,
+    created_at        DATETIME(6)  NOT NULL,
+    sent_at           DATETIME(6)  NULL,
+    UNIQUE KEY uk_event_id (event_id),
+    UNIQUE KEY uk_aggregate_version (aggregate_id, aggregate_version),
+    KEY idx_status_id (status, id)
+);
+```
+
+```kotlin
+@Transactional
+fun approve(command: ApproveCommand) {
+    val payment = paymentRepository.save(Payment.approve(command))
+    outboxRepository.save(
+        OutboxEvent.of(
+            aggregateType = "PAYMENT",
+            aggregateId = payment.id,
+            aggregateVersion = payment.version,
+            eventType = "PaymentApproved",
+            payload = PaymentApproved.from(payment),
+        )
+    )
+}
+```
+
+릴레이는 두 가지 방식으로 만든다. 하나는 폴링이다. 스케줄러가 주기적으로 PENDING 이벤트를 읽어 발행하고 SENT로 바꾼다. 애플리케이션 코드만으로 만들 수 있어서 시작하기 쉽다.
+
+```kotlin
+@Scheduled(fixedDelay = 500)
+fun relay() {
+    val events = outboxRepository.findPending(limit = 100) // ORDER BY id
+    for (event in events) {
+        try {
+            val record = ProducerRecord(event.topic, event.aggregateId, event.payload).apply {
+                // 재발행해도 같은 값이 가야 컨슈머가 중복을 알아본다
+                headers().add("eventId", event.eventId.toByteArray())
+                headers().add("aggregateVersion", event.aggregateVersion.toString().toByteArray())
+            }
+            kafkaTemplate.send(record).get(5, TimeUnit.SECONDS)
+            outboxRepository.markSent(event.id)
+        } catch (e: Exception) {
+            outboxRepository.increaseRetry(event.id)
+            break // 순서를 지키려면 실패한 지점에서 멈춘다
+        }
+    }
+}
+```
+
+여기서 event_id를 놓치기 쉽다. event_id는 outbox에 넣을 때 한 번 만들어지고, 릴레이가 몇 번을 다시 보내든 같은 값이 메시지 헤더나 페이로드에 실려야 한다. 재발행할 때마다 새 ID를 만들면 컨슈머는 매번 다른 이벤트로 보고 뒤에서 볼 멱등 처리가 동작하지 않는다.
+
+다른 하나는 CDC다. Debezium 같은 도구가 MySQL의 binlog나 PostgreSQL의 WAL을 읽어서 outbox 테이블에 들어온 행을 Kafka로 보낸다. Debezium의 Outbox Event Router는 outbox 테이블 구조를 토픽과 키로 바꿔주고, 행의 ID를 메시지 헤더에 실어 보내서 컨슈머가 같은 방식으로 중복을 걸러낼 수 있다. 폴링 주기가 없으니 지연이 짧고 애플리케이션 DB에 폴링 부하도 주지 않는다. 대신 Kafka Connect와 Debezium이라는 운영 대상이 하나 더 생긴다.
+
+어느 쪽이든 Outbox는 비즈니스 데이터의 커밋과 이벤트 기록이 함께 일어나도록 보장한다. 승인이 커밋됐다면 승인 이벤트도 DB에 남아 있고, 릴레이나 브로커가 한동안 죽어 있어도 살아나면 다시 보낼 수 있다.
+
+Outbox가 없애는 건 커밋과 이벤트 기록 사이의 유실이다. Kafka에 도착하는 것까지 저절로 보장되지는 않고 그 뒤는 재시도와 운영의 몫이다. 릴레이가 실제로 복구되어야 하고 Kafka도 다시 쓸 수 있는 상태가 되어야 한다. 재시도로 안 풀린 이벤트는 FAILED로 빠지니 누군가 재처리해야 하고, 아직 나가지 않은 행이 정리 배치에 지워지지 않아야 한다.
+
+## 3. 두 번째 구간: 브로커에 쓰일 때
+
+릴레이가 보낸 메시지는 토픽의 파티션 하나에 쓰인다. 파티션은 여러 브로커에 복제되는데 리더가 쓰기를 받고 팔로워가 따라간다. 리더를 제때 따라오고 있는 복제본 묶음을 ISR이라고 부른다.
+
+프로듀서가 언제 보냈다고 판단할지는 <strong>acks</strong>가 정한다. <strong>acks=0</strong>이면 보내고 끝이라 브로커가 받았는지 모른다. <strong>acks=1</strong>이면 리더가 받는 순간 성공인데, 팔로워에 복제되기 전에 리더가 죽으면 사라진다. <strong>acks=all</strong>이면 ISR 전체가 받아야 성공이다.
+
+Kafka 3.0부터 프로듀서 기본값은 <strong>acks=all</strong>, <strong>enable.idempotence=true</strong>다. 멱등성은 <strong>acks=1</strong>을 직접 지정하는 식의 충돌하는 설정이 없을 때만 기본으로 켜진다. <strong>acks=all</strong>만으로는 부족하다. ISR이 리더 하나로 줄어든 상태라면 ISR 전체가 곧 리더 하나이기 때문이다. 브로커 쪽 <strong>min.insync.replicas</strong> 기본값은 1이라서 보통은 복제 계수 3에 <strong>min.insync.replicas=2</strong>로 맞춰 최소 두 곳에 쓰여야 성공으로 친다. 복제본이 하나만 남으면 쓰기가 실패하는데, 유실을 막는 대신 가용성을 내주는 선택이다.
+
+<strong>unclean.leader.election.enable</strong>은 ISR 밖의 뒤처진 복제본을 리더로 올릴지 정한다. 기본값은 꺼져 있고 돈을 다루는 토픽이라면 그대로 두는 게 맞다. 켜면 가용성을 얻는 대신 커밋된 메시지를 잃을 수 있다.
+
+릴레이 코드에서 <strong>send()</strong> 뒤에 <strong>.get()</strong>을 붙인 이유도 여기 있다. <strong>KafkaTemplate.send()</strong>는 비동기이고 <strong>CompletableFuture</strong>를 돌려준다. 결과를 확인하지 않으면 실패해도 코드는 그냥 지나간다. Outbox 없이 커밋 후 발행을 쓴다면 최소한 실패는 알 수 있게 해둬야 한다.
+
+```kotlin
+kafkaTemplate.send("payment-approved", paymentId, event)
+    .whenComplete { _, ex ->
+        if (ex != null) log.error("발행 실패 paymentId={}", paymentId, ex)
+    }
+```
+
+실패를 로그로 아는 것과 실패한 메시지를 다시 보내는 건 다른 문제다. Outbox는 그 다시 보내기를 테이블 상태로 관리하는 방식이라고 볼 수도 있다.
+
+## 4. Outbox가 새로 가져오는 문제
+
+첫 구간을 막았다고 끝은 아니다. Outbox를 넣으면 생기는 문제가 따로 있다.
+
+### 같은 이벤트가 두 번 나간다
+
+릴레이가 발행에 성공하고 SENT로 바꾸기 직전에 죽으면 다음 릴레이는 그 이벤트를 다시 보낸다. Kafka 발행과 outbox 상태 변경도 결국 서로 다른 저장소에 쓰는 일이라 이 가능성은 없앨 수 없다. dual write 문제는 사라지지 않고 유실 쪽에서 중복 쪽으로 자리를 옮겼다.
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>릴레이가 같은 이벤트를 두 번 보낼 때</div>
+<div style={{display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "6px 8px"}}>
+  <div style={{gridColumn: "1", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>Outbox 릴레이</div>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>Outbox 테이블</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>Kafka</div>
+  <div style={{gridColumn: "4", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>원장 컨슈머</div>
+  <div style={{gridColumn: "2", gridRow: "2", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>1. id=101 PENDING 조회</div>
+  <div style={{gridColumn: "3", gridRow: "3", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>2. 발행 성공 (offset 500)</div>
+  <div style={{gridColumn: "1", gridRow: "4", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>3. SENT 업데이트 전에 재시작</div>
+  <div style={{gridColumn: "2", gridRow: "5", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>4. id=101 여전히 PENDING</div>
+  <div style={{gridColumn: "3", gridRow: "6", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>5. 다시 발행 (offset 501)</div>
+  <div style={{gridColumn: "4", gridRow: "7", background: "#16a34a", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>6. 500 처리 → 원장 반영</div>
+  <div style={{gridColumn: "4", gridRow: "8", background: "#9333ea", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>7. 501 수신 → eventId 중복 → 무시</div>
+</div>
+<p style={{fontSize: "13px", opacity: 0.7, marginTop: "0.5rem"}}>같은 event_id를 가진 메시지가 Kafka에 두 번 쌓였다. 두 번째 처리를 막는 건 컨슈머 쪽 몫이다.</p>
+</div>
+
+프로듀서의 <strong>enable.idempotence</strong>는 여기서 도움이 안 되니, Outbox를 쓰면 컨슈머가 중복을 견디도록 만들어야 한다. 프로듀서 멱등성은 같은 프로듀서 세션 안에서 네트워크 재시도로 생기는 중복을 막는다. 릴레이가 재시작한 뒤 새로 보내는 메시지는 Kafka가 보기엔 전혀 다른 메시지다.
+
+### 순서가 바뀐다
+
+결제 하나에 승인과 취소가 연달아 생겼다면 원장은 승인을 먼저 받아야 한다. Kafka는 파티션 안에서만 순서를 지키고 같은 키를 가진 메시지는 같은 파티션으로 간다. 그래서 <strong>aggregate_id</strong>, 여기서는 결제 ID를 메시지 키로 쓴다. 키만 맞추면 될 것 같지만 그 앞에서 순서가 깨지는 지점이 여럿 있다.
+
+릴레이가 승인 발행에 실패하고 그다음 취소 발행에 성공하면 순서가 뒤집힌다. 위 코드가 실패하면 <strong>break</strong>하는 이유다. 한 건이 계속 실패하면 그 뒤의 이벤트는 전부 막힌다. 전체를 멈출지 같은 결제의 이벤트만 멈출지 정해야 하는데, 후자는 구현이 훨씬 복잡하다.
+
+AUTO_INCREMENT 순서와 커밋 순서도 다르다. ID는 INSERT 때 할당되고 커밋은 그 뒤에 일어나기 때문에, 101번을 받은 트랜잭션보다 102번을 받은 트랜잭션이 먼저 커밋될 수 있다. 그 사이에 릴레이가 돌면 102번이 먼저 나간다. 같은 결제의 승인과 취소가 거의 동시에 다른 트랜잭션에서 만들어진다면 <strong>ORDER BY id</strong>로는 순서를 믿을 수 없다.
+
+릴레이를 여러 대 돌리면 같은 이벤트를 동시에 집어갈 수 있다. <strong>SELECT ... FOR UPDATE SKIP LOCKED</strong>로 나눠 가지면 중복은 줄지만 같은 결제의 승인과 취소를 서로 다른 인스턴스가 집으면 순서가 보장되지 않는다. 릴레이는 ShedLock 같은 것으로 한 대만 돌리거나 결제 ID 기준으로 담당을 나눈다. [분산 락 글](/blog/distributed-lock)에서 본 문제가 여기서 다시 나온다.
+
+프로듀서 재시도도 순서를 바꿀 수 있다. 멱등 프로듀서는 <strong>max.in.flight.requests.per.connection</strong>이 5 이하일 때 재시도해도 파티션 안 순서를 지키지만 멱등성을 끈 채 in-flight를 늘리면 재시도 과정에서 순서가 바뀔 수 있다.
+
+순서가 정말 중요하다면 발행 순서에 기대지 않는 편이 낫다. 위 DDL의 <strong>aggregate_version</strong>처럼 결제 엔티티의 버전을 이벤트와 같은 트랜잭션에서 올리고 그 값을 함께 보낸다.
+
+| event_id | aggregate_id | event_type | aggregate_version |
+|---|---|---|---|
+| UUID-A | PAYMENT-42 | Approved | 1 |
+| UUID-B | PAYMENT-42 | Canceled | 2 |
+
+컨슈머는 결제별로 마지막에 처리한 버전을 기억한다. 받은 버전이 그 이하면 중복이거나 오래된 이벤트이니 버리고, 마지막 버전 + 1보다 크면 앞선 이벤트가 아직 안 온 것이니 보류하거나 나중에 다시 시도한다.
+
+### 테이블과 릴레이를 운영해야 한다
+
+폴링 릴레이는 폴링 주기만큼 늦다. 주기를 줄이면 이벤트가 없는 시간에도 0.5초마다 보낼 게 있는지 묻는 쿼리가 DB로 간다. <strong>(status, id)</strong> 인덱스가 없으면 이 쿼리가 테이블 전체를 훑는다.
+
+outbox 테이블에는 모든 이벤트가 쌓이니 SENT 된 행을 지우거나 옮기는 배치가 필요하다. 대량 DELETE는 그 자체로 락과 복제 지연을 만들어서 날짜 기준으로 파티셔닝해두고 파티션째 버리는 방식이 운영하기 편하다. 다만 MySQL은 파티셔닝 컬럼이 PK를 포함한 모든 유니크 키에 들어가야 해서 위 DDL을 그대로 파티셔닝할 수는 없다. <strong>created_at</strong>을 키에 넣으면 event_id의 전역 유일성이 약해지니 유일성은 컨슈머 쪽 처리 이력에 맡기는 식으로 설계를 같이 바꿔야 한다. 지우기 전에 얼마나 보관할지도 먼저 정해야 한다. 결제 도메인에서는 outbox가 감사 추적의 근거가 되기도 한다.
+
+직렬화가 실패하거나, 토픽이 없거나, 메시지가 <strong>max.request.size</strong>를 넘으면 몇 번을 재시도해도 실패한다. 이런 이벤트가 맨 앞에 있으면 순서를 지키려고 멈춘 릴레이가 계속 멈춰 있다. 재시도 횟수를 넘기면 FAILED로 빼고 알림을 보내는 경로가 있어야 한다. outbox에도 DLT 같은 게 필요한 셈이다.
+
+Outbox는 승인 데이터와 같은 DB에 있어야 의미가 있다. [OSIV 글](/blog/osiv-incident)처럼 writer/reader 라우팅을 쓰는 환경이라면 릴레이의 조회가 replica로 가지 않는지 봐야 한다. 복제 지연 때문에 방금 커밋된 이벤트가 안 보이거나, 이미 SENT 된 이벤트가 PENDING으로 보일 수 있다.
+
+outbox 페이로드는 컨슈머와의 계약이기도 해서 이벤트에 버전을 넣거나 Schema Registry로 호환성을 강제해야 한다. 필드를 바꾸면 이미 쌓여 있던 옛 형식 이벤트와 새 형식이 섞여서 나간다.
+
+## 5. 세 번째 구간: 컨슈머가 읽고 처리할 때
+
+컨슈머는 파티션에서 메시지를 읽고 어디까지 읽었는지를 오프셋으로 커밋한다. 브로커는 이 메시지가 처리됐는지 모른다. 컨슈머가 자기 위치를 기록할 뿐이다. 이 커밋을 언제 하느냐가 유실과 중복을 가른다. 처리 전에 커밋하면 처리 중에 죽었을 때 그 메시지는 다시 오지 않는다. 처리 후에 커밋하면 커밋 전에 죽었을 때 다시 온다. 돈을 다루는 컨슈머라면 처리 후에 커밋하고 중복을 견디는 쪽을 고를 수밖에 없다.
+
+Kafka 클라이언트의 <strong>enable.auto.commit</strong> 기본값은 true다. <strong>auto.commit.interval.ms</strong>(기본 5초)마다 poll로 가져온 위치를 커밋하니 처리를 다른 스레드로 넘기는 구조라면 처리가 끝나기 전에 커밋될 수 있다. Spring Kafka는 이걸 끄고 컨테이너가 직접 커밋한다. 기본 <strong>AckMode.BATCH</strong>는 poll로 가져온 레코드를 리스너가 다 처리한 뒤에 커밋한다. 그런데 리스너 안에서 <strong>@Async</strong>나 별도 스레드풀로 일을 넘기면 리스너가 반환한 순간 처리가 끝났다고 보고 커밋해 버린다.
+
+중복은 리밸런스에서 가장 흔하게 생긴다.
+
+<div style={{margin: "1.5rem 0"}}>
+<div style={{fontWeight: 700, marginBottom: "0.5rem"}}>오프셋 커밋 전에 리밸런스가 일어날 때</div>
+<div style={{display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "6px 8px"}}>
+  <div style={{gridColumn: "1", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>컨슈머 A</div>
+  <div style={{gridColumn: "2", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>Kafka</div>
+  <div style={{gridColumn: "3", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>컨슈머 B</div>
+  <div style={{gridColumn: "4", gridRow: "1", fontSize: "12px", fontWeight: 700, textAlign: "center", borderBottom: "2px solid #94a3b8", paddingBottom: "4px"}}>원장 DB</div>
+  <div style={{gridColumn: "1", gridRow: "2", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>1. offset 1000–1499 poll</div>
+  <div style={{gridColumn: "4", gridRow: "3", background: "#2563eb", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>2. 1000–1300 반영 (DB 커밋 완료)</div>
+  <div style={{gridColumn: "1", gridRow: "4", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>3. 처리 지연으로 max.poll.interval.ms 초과 · 오프셋은 아직 커밋 전</div>
+  <div style={{gridColumn: "2", gridRow: "5", background: "#64748b", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>4. A를 그룹에서 제외 · 리밸런스</div>
+  <div style={{gridColumn: "3", gridRow: "6", background: "#16a34a", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>5. 마지막 커밋 offset 1000부터 다시 poll</div>
+  <div style={{gridColumn: "4", gridRow: "7", background: "#dc2626", color: "#fff", borderRadius: "4px", padding: "4px 8px", fontSize: "12px", lineHeight: 1.4}}>6. 1000–1300 두 번째 반영 시도</div>
+</div>
+<p style={{fontSize: "13px", opacity: 0.7, marginTop: "0.5rem"}}>DB에는 반영됐지만 오프셋은 커밋되지 않은 구간이 다른 컨슈머에게 다시 간다.</p>
+</div>
+
+<strong>max.poll.interval.ms</strong>(기본 5분) 안에 다음 poll을 하지 못하면 컨슈머는 죽은 것으로 간주되고 파티션이 다른 컨슈머에게 넘어간다. 한 번에 가져오는 <strong>max.poll.records</strong>(기본 500)가 많고 건당 처리가 느리면 멀쩡히 일하던 컨슈머가 쫓겨난다. 넘겨받은 컨슈머도 같은 이유로 쫓겨나면 리밸런스가 반복되고 처리는 계속되는데 오프셋은 앞으로 가지 않는다. <strong>max.poll.records</strong>를 처리 시간에 맞게 줄이고 리스너 안의 외부 호출 타임아웃을 짧게 거는 게 보통의 대응이다.
+
+새 컨슈머 그룹도 조심해야 한다. <strong>auto.offset.reset</strong> 기본값은 <strong>latest</strong>라서 커밋된 오프셋이 없는 그룹은 지금부터 들어오는 메시지만 읽는다. 원장 컨슈머를 배포하면서 그룹 이름을 바꿨다면 그 전까지 쌓인 메시지는 건너뛴다. 커밋된 오프셋이 보존 기간을 넘겨 지워졌을 때도 같다. 유실을 견딜 수 없다면 <strong>earliest</strong>로 두고 처음부터 다시 읽는 상황은 멱등 처리로 견딘다.
+
+### 중복을 견디는 방법
+
+Kafka에도 exactly-once가 있지만 범위가 정해져 있다. 멱등 프로듀서와 트랜잭션을 합쳐서 Kafka에서 읽고, 처리하고, 다시 Kafka에 쓰는 흐름을 원자적으로 만든다. 처리 결과를 외부 DB에 쓰는 원장 컨슈머에게는 해당되지 않는다. DB 커밋과 오프셋 커밋은 여전히 다른 트랜잭션이라 중복은 DB 쪽에서 막아야 한다.
+
+가장 흔하게는 처리한 이벤트 ID를 기록하는데, 비즈니스 처리와 이력 INSERT가 같은 트랜잭션에 들어가야 한다.
+
+```kotlin
+@KafkaListener(topics = ["payment-approved"], groupId = "ledger")
+@Transactional
+fun handle(event: PaymentApproved, @Header("eventId") eventId: String) {
+    // 릴레이가 헤더에 실어 보낸 outbox의 event_id
+    val firstTime = processedEventRepository.insertIgnore(eventId, consumer = "ledger")
+    if (!firstTime) return // 이미 처리한 이벤트
+
+    ledgerRepository.save(LedgerEntry.debit(event.paymentId, event.amount))
+}
+```
+
+```sql
+CREATE TABLE processed_event (
+    consumer     VARCHAR(50) NOT NULL,
+    event_id     CHAR(36)    NOT NULL,
+    processed_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (consumer, event_id)
+);
+```
+
+SELECT로 먼저 있는지 보고 없으면 처리하는 방식은 안 되고, 판단은 유니크 제약에 맡겨야 한다. 리밸런스 직후처럼 같은 메시지가 두 컨슈머에 동시에 들어오면 둘 다 없다고 보고 둘 다 처리한다.
+
+도메인 자체의 유일성을 쓰면 더 강하게 막을 수 있다. 원장 항목에 <strong>(payment_id, entry_type)</strong> 유니크 제약을 걸면 같은 승인의 원장 반영은 이벤트가 몇 번 오든 한 번만 들어간다. 운영자가 누락된 구간을 다시 발행하면서 새 event_id를 붙였더라도 막힌다. 다만 키는 도메인에 맞게 골라야 한다. 부분 취소처럼 같은 결제에서 같은 유형의 거래가 여러 번 생길 수 있다면 이 키는 정상 거래까지 막는다. 그때는 취소 거래 ID처럼 거래 하나하나를 가리키는 값을 키에 넣는다.
+
+상태 전이도 같은 일을 한다. <strong>UPDATE settlement SET status = 'DONE' WHERE id = ? AND status = 'PENDING'</strong>은 두 번 실행돼도 두 번째는 영향받은 행이 0이다.
+
+컨슈머가 가맹점 정산 이체 같은 외부 API를 부른다면 DB 제약으로는 못 막는다. 외부 시스템이 멱등성 키를 받아주면 이벤트에서 만든 키를 보내면 된다. 받아주지 않는다면 호출 전 상태 기록, 호출, 결과 기록으로 나눠서 호출은 했는데 결과를 모르는 상태를 따로 남겨야 한다. 그 상태는 결국 사람이나 대사가 정리하게 된다.
+
+## 6. 처리에 실패한 메시지
+
+처리하다 실패하면 다시 하면 되는 실패인지부터 본다. DB 커넥션 타임아웃, 외부 API 503, 락 경합은 잠시 뒤에 다시 하면 성공한다. 역직렬화 불가, 필수 필드 누락, 비즈니스 검증 실패는 백 번을 다시 해도 실패한다. 경계가 애매한 것은 간격을 두고 몇 번 재시도한 뒤에 판단하는 편이 안전하다. 존재하지 않는 결제 ID를 참조하는 이벤트는 영구적 실패처럼 보이지만, 최종 일관성 때문에 아직 반영되지 않았을 뿐일 수 있다.
+
+영구적 실패를 계속 재시도하면 그동안 파티션이 막히고, 일시적 실패를 바로 버리면 멀쩡히 처리될 메시지를 잃는다. Spring Kafka의 <strong>DefaultErrorHandler</strong>는 따로 설정하지 않으면 실패한 레코드를 몇 번 재시도한 뒤 로그만 남기고 건너뛴다. 컨슈머는 계속 돌고 서비스도 멀쩡해 보이는데 그 메시지는 처리되지 않은 채 지나간다.
+
+```kotlin
+@Bean
+fun errorHandler(template: KafkaTemplate<String, Any>): DefaultErrorHandler {
+    val recoverer = DeadLetterPublishingRecoverer(template) // 기본: <원본 토픽>.DLT, 같은 파티션
+    val backOff = ExponentialBackOffWithMaxRetries(3).apply {
+        initialInterval = 1_000
+        multiplier = 2.0
+    }
+    return DefaultErrorHandler(recoverer, backOff).apply {
+        addNotRetryableExceptions(
+            DeserializationException::class.java,
+            InvalidPaymentEventException::class.java,
+        )
+    }
+}
+```
+
+이렇게 두면 재시도할 만한 예외는 몇 번 다시 해보고, 그래도 안 되거나 재시도할 수 없는 예외면 DLT로 보내고 다음 메시지로 넘어간다.
+
+<strong>DeadLetterPublishingRecoverer</strong>는 기본적으로 원본과 같은 번호의 파티션으로 보낸다. Spring Kafka 2.7부터는 그 파티션이 DLT에 실제로 있는지 확인하고, 없으면 파티션 지정을 비워 프로듀서가 고르게 한다. 그 이전 버전이거나 이 확인을 끈 설정이라면 DLT 파티션이 원본보다 적을 때 발행이 실패하니 쓰는 버전을 확인해야 한다.
+
+DLT 발행 자체가 실패할 수도 있다. 원본 처리도 실패하고 DLT 발행도 실패했는데 원본 오프셋을 커밋하면 그 메시지는 어디에도 남지 않는다. 발행 결과를 기다렸다가 실패하면 예외를 던져 원본을 다시 처리하게 두는 쪽이 안전하고 이 동작도 버전과 설정에 따라 다르다.
+
+메시지를 객체로 바꾸지 못하면 리스너까지 오지도 못한다. <strong>ErrorHandlingDeserializer</strong>로 감싸지 않으면 같은 메시지를 끝없이 다시 읽는 poison pill이 된다. 블로킹 재시도는 재시도하는 동안 같은 파티션의 뒤 메시지를 모두 세워두고 백오프를 길게 잡으면 <strong>max.poll.interval.ms</strong>를 넘겨 리밸런스까지 부른다.
+
+이걸 피하려고 <strong>@RetryableTopic</strong>으로 실패한 메시지를 재시도 토픽에 보내고 원본 파티션은 계속 진행시키는 방법이 있다. 처리량은 지켜지지만 순서가 깨진다. 승인 이벤트가 재시도 토픽으로 빠진 사이 같은 결제의 취소가 먼저 처리되고, 취소가 승인 내역이 없다며 실패해서 재시도 토픽으로 가면 둘은 거기서 다시 경주한다. 원장처럼 순서가 중요한 컨슈머라면 블로킹 재시도를 쓰거나 앞의 버전 비교처럼 선행 이벤트가 아직 안 왔음을 알아채고 보류할 수 있어야 한다.
+
+DLT로 보낸 다음에 할 일이 더 많다. 알림이 없으면 DLT에 무엇이 들어왔는지 아무도 모른다. 원인을 고친 뒤 DLT 메시지를 원본 토픽으로 되돌리는 도구가 있어야 하고 그렇게 다시 넣으면 또 중복이 생기니 멱등 처리가 여기서도 필요하다. 승인이 DLT에 있는 동안 취소가 먼저 처리됐다면 나중에 승인을 재처리할 때 원장 순서가 뒤집힌다. DLT도 토픽이라 보존 기간이 지나면 사라진다. 모니터링, 알림, 원인 분류, 재처리 도구, 처리 기록까지 있어야 DLT가 쓸모 있다.
+
+## 7. 결제, 정산, 원장에서는 어떻게 고를까
+
+카드사나 PG처럼 돈을 다루는 곳에는 다른 도메인과 다른 전제가 하나 있다. 대사는 어차피 한다. 카드 승인 내역과 매입 내역, 내부 원장과 외부 기관의 정산 파일, 가맹점 지급액과 실제 이체 내역을 맞춰보는 일은 메시지 시스템이 있든 없든 해야 한다. 이 전제가 Outbox를 볼 때 판단을 꽤 바꾼다.
+
+Outbox를 쓰면 승인이 커밋됐을 때 승인 이벤트도 outbox에 확실히 남는다. 대사에서 차이가 났을 때 outbox 상태만 보면 이벤트가 아직 안 나간 건지, 나갔는데 컨슈머가 처리하지 못한 건지 바로 가를 수 있어서 원인을 좁히기 쉽다. 언제 어떤 이벤트가 생겼고 언제 발행됐는지가 DB에 남으니 원장 반영이 왜 늦었는지 답할 수 있고, 특정 구간을 다시 보내야 할 때도 outbox 상태만 되돌리면 된다. 서비스 코드는 outbox에 쓰는 것까지만 알면 되고 발행 실패 처리가 비즈니스 로직에 섞이지 않는다.
+
+Outbox 없이 가는 길도 있다. <strong>AFTER_COMMIT</strong>으로 발행하고 실패하면 실패 테이블에 남기거나 재시도한다. 실패 테이블은 원래 트랜잭션이 이미 커밋된 뒤라 <strong>REQUIRES_NEW</strong> 같은 별도 트랜잭션으로 써야 하고 그 기록마저 실패할 수 있다. 프로세스가 죽어서 생긴 유실은 대사가 잡는다. 결제 DB의 승인 건과 원장의 반영 건을 주기적으로 비교해서 원장에 없는 승인에 보정 이벤트를 만든다. 정산처럼 실시간일 필요가 없는 흐름은 이벤트를 받지 않고 결제 DB나 그 복제본을 직접 읽는 배치로 처리하면 유실이라는 개념 자체가 없다. 컨슈머 쪽 실패를 DLT와 재처리 도구로 다루는 건 어느 쪽이든 같다.
+
+이쪽은 움직이는 부품이 적다. outbox 테이블도, 릴레이도, CDC도 없다. 대신 정합성을 맞추는 일이 실시간 구조에서 사후 탐지와 보정으로 넘어가고, 유실이 생기면 다음 대사 때까지 원장이 틀린 채로 있다.
+
+| 방식 | 유실 | 중복 | 정합성이 맞춰지는 시점 | 새로 생기는 운영 부담 |
+|---|---|---|---|---|
+| 동기 호출 | 대부분 바로 앎, 타임아웃은 결과 불명 | 재시도 시 발생 | 즉시 (또는 실패) | 장애 전파, 부분 실패 처리 |
+| 커밋 후 발행 + DLT + 대사 | 드물게 발생, 대사에서 발견 | 발생 | 대사 주기 | 대사 쿼리, 보정 프로세스 |
+| Outbox | 커밋과 이벤트 기록 사이의 유실 방지, 발행 실패는 재시도로 복구 | 배제할 수 없음 | 릴레이 지연 수준 | 릴레이, 테이블 정리, 순서 관리 |
+| 배치 (원천 읽기) | 없음 | 배치 재실행 시 | 배치 주기 | 배치 운영, 실시간성 포기 |
+
+나라면 이벤트마다 다르게 고르겠다. 원장 반영은 늦게 맞춰지면 잔액 조회나 한도 계산까지 틀어지니 Outbox를 들일 가치가 가장 크다. 원장이 결제와 같은 DB에 있다면 같은 트랜잭션에서 바로 쓰는 것도 방법이고 그 경우엔 비동기로 뺄 이유부터 따져봐야 한다. 정산은 하루 단위로 집계되고 원천 데이터가 분명하니 이벤트를 하나씩 받아 누적하기보다 배치로 원천을 읽는 편이 단순하고 정확한 경우가 많다. 이벤트는 정산 대상이 생겼다는 신호 정도로 쓴다. 알림이나 마케팅, 통계는 한두 건 빠져도 치명적이지 않아서 커밋 후 발행이면 충분하고, 여기까지 Outbox를 붙이면 비용만 는다. 이상거래 탐지 결과가 승인을 막아야 한다면 그건 처음부터 승인 경로 안의 동기 호출이어야 한다. 한도 차감처럼 결과에 따라 사용자 응답이 달라지는 것도 마찬가지다.
+
+Outbox를 써도 대사가 없어지지는 않는다. 컨슈머 버그, 잘못된 재처리, 사람의 실수는 Outbox가 막지 못한다. Outbox로는 대사에서 나올 차이가 줄어들 뿐이고, 그렇게 남은 차이는 여전히 대사가 찾는다.
+
+## 8. 도입한 뒤에 부딪히는 것들
+
+방금 결제했는데 내역에 없다는 문의가 온다. 최종 일관성은 설계 문서에서는 한 줄이지만 사용자에게는 버그다. 승인 직후 화면은 원장 대신 결제 DB에서 읽게 하거나 반영 중이라는 상태를 보여주는 식으로 화면까지 같이 바뀌어야 한다.
+
+파티션 수를 늘리면 순서가 깨지니 처음부터 여유 있게 잡는 게 낫다. 기본 파티셔너는 키의 해시를 파티션 수로 나눈 나머지로 파티션을 정하기 때문에 파티션이 늘면 같은 키가 다른 파티션으로 간다. 늘리는 시점 전후로 같은 결제의 이벤트가 서로 다른 파티션에 있으면 순서를 보장할 수 없다.
+
+대형 가맹점 ID를 키로 쓰면 그 가맹점 이벤트가 한 파티션에 몰리고 그 파티션을 맡은 컨슈머만 랙이 쌓인다. 순서가 필요한 단위와 부하를 나눌 단위가 다를 때 키 설계가 어려워진다.
+
+생산자가 필드 이름을 바꾸면 모든 컨슈머가 영향을 받는다. 동기 API라면 버전을 나누면 되지만, 토픽에는 옛 형식 메시지가 보존 기간만큼 남아 있어서 컨슈머가 두 형식을 다 읽을 수 있어야 한다.
+
+동기 호출에서는 trace ID 하나로 흐름이 보이지만 메시지를 건너면 끊긴다. 헤더에 trace ID를 실어 보내지 않으면 이 원장 항목이 어느 승인 요청에서 왔는지 찾기 어렵다. 테스트도 보내고 기다렸다가 확인해야 해서 느리고 불안정해지고 중복이나 순서 뒤바뀜, 리밸런스 같은 상황은 일부러 만들지 않으면 테스트에서 드러나지 않는다.
+
+비동기 구조에서는 실패가 응답으로 돌아오지 않으니 무엇을 지켜볼지도 미리 정해둬야 한다. 컨슈머 랙은 파티션 끝 오프셋과 컨슈머 그룹이 커밋한 오프셋의 차이인데, 랙은 건수이고 보존 기간은 시간이라 바로 비교할 수 없다. 랙 1만 건이 초당 수천 건 들어오는 토픽에서는 몇 초 분량이지만 하루에 몇 건 들어오는 토픽에서는 몇 달 분량이다. 가장 오래된 미처리 메시지가 얼마나 묵었는지를 같이 봐야 하고 그 시간이 보존 기간에 가까워지면 읽지도 못한 메시지가 지워진다.
+
+| 지표 | 발견할 수 있는 문제 |
+|---|---|
+| Outbox PENDING 건수 | 발행 처리량 부족 |
+| 가장 오래된 PENDING 이벤트의 나이 | 발행 지연, 릴레이 장애 |
+| Outbox FAILED 건수 | 재시도로 해결되지 않는 발행 실패 |
+| 컨슈머 랙과 가장 오래된 미처리 메시지의 나이 | 컨슈머 처리 지연 |
+| DLT 유입 건수 | 컨슈머 처리 실패 |
+| 리밸런스 횟수 | 컨슈머 불안정 |
+| 멱등 처리로 걸러진 중복 건수 | 중복 발행, 재처리 빈도 |
+| 대사 불일치 건수 | 비즈니스 데이터 정합성 문제 |
+
+위쪽 지표로는 파이프라인이 막혔는지를 본다. 대사 불일치는 파이프라인이 멀쩡해 보여도 돈이 맞는지를 보여주는 지표라서 다른 지표가 다 정상인데 대사만 어긋난다면 컨슈머 로직이나 재처리 과정을 의심해야 한다.
+
+## 마무리
+
+Outbox를 쓸지 말지에서 시작했지만 이벤트 하나를 끝까지 따라가 보면 Outbox가 맡는 건 첫 구간뿐이다. 브로커에 쓰이는 구간, 컨슈머가 처리하는 구간, 실패한 메시지를 다시 넣는 구간은 Outbox가 있든 없든 따로 챙겨야 한다. 결제처럼 대사가 원래 있는 도메인이라면 첫 구간을 대사에 맡기는 것도 충분히 말이 되는 선택이다.
+
+그래서 이벤트마다 이게 한 건 빠지면 누가 언제 알아채는지를 먼저 물어보는 게 좋다고 생각한다. 바로 알아채야 하면 Outbox를, 다음 대사에서 알아채도 되면 커밋 후 발행을, 몰라도 괜찮다면 그냥 보내면 된다.
