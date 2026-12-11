@@ -1,0 +1,961 @@
+---
+title: Redis로 설계하는 대규모 티켓팅 대기열
+date: 2026-12-11
+description: 사용자 한 명이 대기열에 줄을 서서 순번을 확인하고, 입장 허가를 받고, 자리를 비우기까지를 따라가며 Redis Sorted Set과 Lua 스크립트로 무엇을 지키고 무엇은 지키지 못하는지 정리한다.
+thumbnailUrl: /posts/thumbnail/redis.png
+---
+
+![](/posts/thumbnail/redis.png)
+
+오후 8시 정각에 예매가 열린다. 7시 59분부터 사람들이 새로고침을 누르고 8시 0분 0초에 10만 명이 동시에 예매 버튼을 누른다. 이 요청을 그대로 예매 서버에 보내면 어딘가는 버티지 못한다. 구성에 따라 스레드 풀일 수도, Gateway나 네트워크일 수도 있다. 좌석 조회와 선점이 DB를 거치는 구조라면 커넥션 풀이 유력한 후보다. 좌석 조회 한 번에 커넥션 하나, 선점 한 번에 락 하나를 쓰는데 그게 10만 개 동시에 들어온다.
+
+대기열은 이 요청을 앞에서 붙잡아 두는 장치다. 예매 서버가 감당할 수 있는 만큼만 들여보내고 나머지는 줄을 세운다. 말로는 간단한데 막상 만들면 질문이 줄줄이 나온다. 내 앞에 몇 명이 있는지는 어떻게 알려주는가. 서버가 여러 대일 때 정해진 인원을 넘기지 않으려면 어떻게 하는가. 입장 허가를 받은 사람이 브라우저를 닫으면 그 자리는 언제 비는가.
+
+이 글은 사용자 한 명을 따라간다. 줄을 서고, 순번을 확인하고, 입장 허가를 받고, 예매 페이지에 들어갔다가 자리를 비우기까지. 구현은 Redis의 Sorted Set과 Lua 스크립트를 쓴다.
+
+> 대기열이 나눠주는 건 좌석이 아니라 예매 서버에 들어갈 수 있는 시간이다.
+
+## 1. 전체 구성
+
+| 구성 요소   | 하는 일                                          |
+| ----------- | ------------------------------------------------ |
+| 로드밸런서  | 여러 Gateway로 요청을 나눈다                     |
+| API Gateway | 로그인 확인, 입장 토큰 검증, 라우팅, 요청량 제한 |
+| 대기열 서버 | 줄 세우기, 순번 조회, 입장 토큰 발급             |
+| 입장 워커   | 대기 중인 사용자를 입장 상태로 옮긴다            |
+| Redis       | 대기 순번, 입장 상태, 토큰, 초당 허용량          |
+| 예매 서버   | 좌석 조회, 좌석 선점, 주문과 결제                |
+| RDBMS       | 좌석, 주문, 결제처럼 남아야 하는 데이터          |
+| PG          | 실제 결제 승인과 취소                            |
+
+<div style={{ margin: "1.5rem 0" }}>
+  <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>전체 구성</div>
+  <div
+    style={{
+      display: "grid",
+      gridTemplateColumns: "repeat(3, 1fr)",
+      gap: "6px 8px",
+    }}
+  >
+    <div
+      style={{
+        gridColumn: "1 / 4",
+        gridRow: "1",
+        background: "#64748b",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      사용자
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 4",
+        gridRow: "2",
+        textAlign: "center",
+        fontSize: "12px",
+        opacity: 0.6,
+      }}
+    >
+      ↓
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 4",
+        gridRow: "3",
+        background: "#64748b",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      로드밸런서
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 4",
+        gridRow: "4",
+        textAlign: "center",
+        fontSize: "12px",
+        opacity: 0.6,
+      }}
+    >
+      ↓
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 4",
+        gridRow: "5",
+        background: "#475569",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      API Gateway · 로그인 확인, 입장 토큰 검증
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "6",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      대기열 트래픽
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "6",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      입장 처리
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "6",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      예매 트래픽
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "7",
+        background: "#2563eb",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      대기열 서버 · 등록, 순번 조회, 토큰 발급
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "7",
+        background: "#9333ea",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      입장 워커 · 1초마다 waiting → active
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "7",
+        background: "#16a34a",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      예매 서버 · 좌석, 주문, 결제
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 3",
+        gridRow: "8",
+        textAlign: "center",
+        fontSize: "12px",
+        opacity: 0.6,
+      }}
+    >
+      ↓
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "8",
+        textAlign: "center",
+        fontSize: "12px",
+        opacity: 0.6,
+      }}
+    >
+      ↓
+    </div>
+    <div
+      style={{
+        gridColumn: "1 / 3",
+        gridRow: "9",
+        background: "#dc2626",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      Redis · waiting, active, 입장 정보, 허용량
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "9",
+        background: "#0f766e",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      RDBMS · 좌석, 주문, 결제
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "10",
+        textAlign: "center",
+        fontSize: "12px",
+        opacity: 0.6,
+      }}
+    >
+      ↓
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "11",
+        background: "#0f766e",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "6px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+        textAlign: "center",
+      }}
+    >
+      PG · 결제 승인과 취소
+    </div>
+  </div>
+  <p style={{ fontSize: "13px", opacity: 0.7, marginTop: "0.5rem" }}>
+    대기열 조회와 예매는 Gateway 뒤에서 갈라진다. 두 흐름이 만나는 곳은
+    Gateway의 입장 토큰 검증과 Redis뿐이다.
+  </p>
+</div>
+
+Gateway와 대기열 서버, 예매 서버는 상태를 들고 있지 않다. 여러 서버가 함께 봐야 하는 대기열 상태는 전부 Redis에 둔다.
+
+Redis만 있으면 되지 왜 대기열 서버를 따로 두냐고 물을 수 있다. 클라이언트가 Redis에 직접 붙을 수는 없으니 누군가는 HTTP를 받아서 로그인을 확인하고 중복 등록을 막고 토큰을 발급해야 한다. 처음에는 예매 서버 안의 모듈로 시작해도 된다. 떼어 내면 대기열 조회 트래픽과 예매 트래픽이 격리되고 서버도 각자 필요한 만큼 늘리면 된다. 10만 명이 몇 초마다 순번을 묻는다. 이 트래픽이 좌석 선점 요청과 같은 서버에서 커넥션을 나눠 쓰면 대기열을 만든 의미가 줄어든다.
+
+## 2. 무엇을 제한하는가
+
+대기열은 숫자 두 개를 제한하는데 둘을 섞어서 생각하면 설계가 꼬인다.
+
+하나는 동시에 예매 페이지 안에 있을 수 있는 인원이다. 최대 1,000명이라고 하자. 안에 1,000명이 있으면 누군가 나가야 다음 사람이 들어온다.
+
+다른 하나는 초당 새로 들여보내는 인원이다. 초당 100명이라고 하자. 안이 텅 비어 있어도 한 번에 1,000명을 넣지 않는다. 막 입장한 사람들은 곧바로 좌석 조회를 누르는데 1,000명이 같은 순간에 누르면 대기열 없이 받은 것과 비슷한 급류가 예매 서버를 친다.
+
+| 현재 안에 있는 인원 | 이번에 들일 수 있는 인원 | 처리 후 |
+| ------------------: | -----------------------: | ------: |
+|                   0 |                      100 |     100 |
+|                 500 |                      100 |     600 |
+|                 950 |                       50 |   1,000 |
+|               1,000 |                        0 |   1,000 |
+
+매번 들여보낼 인원은 대기자 수, 이번 초에 남은 허용량, 남은 자리 중 가장 작은 값이다.
+
+## 3. 줄을 선다
+
+Redis에 Sorted Set 두 개를 둔다. 하나는 대기 중인 사용자, 하나는 입장한 사용자다.
+
+```
+queue:{concert-1}:waiting    member = userId, score = 대기 순번
+queue:{concert-1}:active     member = userId, score = 입장 권한 만료 시각
+queue:{concert-1}:sequence   INCR로 늘어나는 순번
+queue:{concert-1}:rate       이번 초에 들여보낸 인원
+queue:{concert-1}:admission       사용자별 admission ID, 입장 시각, 토큰
+queue:{concert-1}:admission-seq   admission ID 발급용 순번
+```
+
+핵심은 waiting과 active 두 Sorted Set이고 나머지는 순번 발급, 입장 정보, 속도 제한을 위한 보조 키다. waiting의 score는 순번이고 active의 score는 만료 시각이다. 같은 자료구조라도 score가 뜻하는 게 다르고 뒤에서 보면 이 차이 덕에 꽤 많은 일이 단순해진다.
+
+순번을 현재 시각으로 하면 같은 밀리초에 들어온 사람들의 순서가 애매해진다. 서버마다 시계가 조금씩 다르면 더 애매해진다. 순번에는 INCR로 발급한 숫자를 쓴다. Redis 안에서 하나씩 올라가니 같은 번호가 두 번 나오지 않는다.
+
+여기서 말하는 공정성의 기준은 Redis가 등록을 처리한 순서다. 사용자가 버튼을 누른 시각은 따지지 않으니 네트워크가 느린 사람은 조금 손해를 본다. 그래도 클라이언트 시각을 믿기 시작하면 시계를 조작하는 사람을 막을 방법이 없다.
+
+등록은 Lua 스크립트 하나로 처리한다. INCR과 ZADD를 따로 보내면 그 사이에 서버가 죽어서 번호만 발급되고 줄에는 안 서거나, 나중에 번호를 받은 요청이 먼저 ZADD되는 일이 생긴다. 같은 사람이 새로고침으로 두 번 등록하는 것도 막아야 한다.
+
+```lua
+-- KEYS[1] waiting, KEYS[2] active, KEYS[3] sequence
+-- ARGV[1] userId
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local expiresAt = redis.call('ZSCORE', KEYS[2], ARGV[1])
+if expiresAt and tonumber(expiresAt) > now then
+  return -1                                  -- 아직 유효한 입장 권한이 있다
+end
+local existing = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if existing then
+  return tonumber(existing)                  -- 이미 줄에 있으면 원래 순번을 돌려준다
+end
+local seq = redis.call('INCR', KEYS[3])
+redis.call('ZADD', KEYS[1], seq, ARGV[1])
+return seq
+```
+
+새로고침해도 원래 순번이 그대로 돌아온다. 맨 뒤로 밀리지 않으니 사용자도 새로고침을 연타할 이유가 줄어든다. 워커가 아직 치우지 않은 만료 권한이 active에 남아 있을 수 있어서 active에 있는지만 보지 않고 만료 시각까지 확인한다. 만료된 사람이 다시 등록하면 새 순번을 받아 줄 맨 뒤로 간다.
+
+내 앞에 몇 명이 있는지는 ZRANK로 구한다. 0부터 세니까 ZRANK 값이 곧 앞에 있는 사람 수다. 앞사람들이 입장해서 waiting에서 빠지면 내 score는 그대로인데 ZRANK가 줄어든다. 누가 빠질 때마다 나머지 10만 명의 순번을 하나씩 고쳐 쓸 필요가 없다. score는 처음 받은 번호로 두고 순위는 물을 때마다 계산한다. Sorted Set이 커지면 내부적으로 skip list를 쓰고 각 링크가 몇 칸을 건너뛰는지 기억하고 있어서 순위 계산도 O(log N)에 끝난다.
+
+## 4. 입장시킨다
+
+워커가 1초마다 돌면서 waiting 앞쪽 사용자를 active로 옮긴다. 단순하게 짜면 남은 자리를 세고 그만큼 꺼내서 넣는다.
+
+```kotlin
+@Scheduled(fixedDelay = 1000)
+fun admit() {
+    val room = MAX_ACTIVE - redis.zCard(activeKey)
+    if (room <= 0) return
+    val users = redis.zPopMin(waitingKey, minOf(room, PER_SECOND))
+    users.forEach { redis.zAdd(activeKey, now() + IDLE_TTL, it) }
+}
+```
+
+최대 동시 인원 1,000명, 지금 안에 970명이 있다고 하자. 워커가 한 대면 동작한다. 배포 중이라 두 대가 겹치거나 HA를 위해 여러 대를 띄우면 깨진다.
+
+<div style={{ margin: "1.5rem 0" }}>
+  <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>
+    워커 두 대가 동시에 입장시킬 때
+  </div>
+  <div
+    style={{
+      display: "grid",
+      gridTemplateColumns: "repeat(3, 1fr)",
+      gap: "6px 8px",
+    }}
+  >
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      워커 A
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      Redis
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      워커 B
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "2",
+        background: "#2563eb",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      1. ZCARD active → 970
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "3",
+        background: "#16a34a",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      2. ZCARD active → 970
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "4",
+        background: "#2563eb",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      3. 남은 자리 30 · ZPOPMIN 30
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "5",
+        background: "#16a34a",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      4. 남은 자리 30 · ZPOPMIN 30
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "6",
+        background: "#dc2626",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      5. active 1,030명 · 최대 1,000명 초과
+    </div>
+  </div>
+  <p style={{ fontSize: "13px", opacity: 0.7, marginTop: "0.5rem" }}>
+    명령 하나하나는 원자적이지만 조회하고 계산하고 꺼내는 흐름 전체는 아니다. 그
+    사이에 다른 워커가 끼어든다.
+  </p>
+</div>
+
+[분산 락 글](/blog/distributed-lock)에서 본 것처럼 ShedLock으로 워커를 한 대만 돌릴 수도 있지만 락이 풀리는 순간의 겹침까지 생각하면 판단 자체를 Redis 안으로 넣는 편이 깔끔하다.
+
+```lua
+-- KEYS[1] waiting, KEYS[2] active, KEYS[3] rate, KEYS[4] admission, KEYS[5] admission-seq
+-- ARGV[1] 최대 동시 인원, ARGV[2] 초당 입장 인원, ARGV[3] 첫 조회 유예(ms), ARGV[4] 한 번에 꺼낼 최대 수
+-- ARGV[5] 한 번에 정리할 최대 수
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+-- 만료된 입장 권한부터 치운다. 입장 정보도 함께 지운다
+local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, tonumber(ARGV[5]))
+for _, u in ipairs(expired) do
+  redis.call('ZREM', KEYS[2], u)
+  redis.call('HDEL', KEYS[4], u .. ':id', u .. ':at', u .. ':token')
+end
+local activeRoom = tonumber(ARGV[1]) - redis.call('ZCARD', KEYS[2])
+
+-- 이번 초에 이미 들여보낸 수
+local window = math.floor(now / 1000)
+local used = 0
+if tonumber(redis.call('HGET', KEYS[3], 'window') or '-1') == window then
+  used = tonumber(redis.call('HGET', KEYS[3], 'count'))
+end
+local rateRoom = tonumber(ARGV[2]) - used
+
+local n = math.min(activeRoom, rateRoom, tonumber(ARGV[4]))
+if n <= 0 then return 0 end
+
+local popped = redis.call('ZPOPMIN', KEYS[1], n)
+local admitted = #popped / 2
+for i = 1, #popped, 2 do
+  local u = popped[i]
+  local admissionId = redis.call('INCR', KEYS[5])
+  redis.call('ZADD', KEYS[2], now + tonumber(ARGV[3]), u)
+  redis.call('HSET', KEYS[4], u .. ':id', admissionId, u .. ':at', now)
+end
+redis.call('HSET', KEYS[3], 'window', window, 'count', used + admitted)
+return admitted
+```
+
+Redis는 Lua 스크립트를 실행하는 동안 다른 클라이언트의 명령을 끼워 넣지 않는다. 워커 A의 스크립트가 30명을 넣고 끝나면 워커 B의 스크립트는 이미 1,000명이 된 active를 보고 아무도 넣지 않는다. 워커가 몇 대든 판단은 Redis 한 곳에서 한 번에 하나씩 일어난다. 워커를 여러 대 띄워도 초당 100명이 초당 300명이 되지 않는다. 허용량을 Redis에 두고 같은 스크립트 안에서 확인하고 차감하기 때문이다.
+
+시각은 Redis의 TIME에서 가져온다. 워커 서버마다 시계가 다르면 누구는 만료됐다고 보고 누구는 아니라고 본다.
+
+입장 정보는 공연별 hash 하나에 넣고 사용자별로 필드를 나눴다. 스크립트가 만지는 키는 KEYS로 미리 넘겨야 하는데 이번에 누가 꺼내질지는 ZPOPMIN을 해봐야 안다. 사용자별 키를 스크립트 안에서 이름을 조립해 쓰면 Redis Cluster에서는 그 키가 다른 슬롯에 있을 수 있어 동작이 보장되지 않는다. 공연별 hash는 이름을 미리 알 수 있으니 KEYS로 넘기면 된다. admission ID는 같은 사람이 두 번째로 입장했을 때 예전 입장의 토큰과 지금 입장을 구분하는 데 쓴다. 토큰 자체는 사용자가 처음 상태를 조회할 때 발급 스크립트가 같은 hash에 저장한다.
+
+ZPOPMIN과 ZADD도 같은 스크립트 안에 둔다. 꺼낸 사용자를 워커 메모리에 들고 있다가 ZADD하는 구조면 그 사이에 워커가 죽었을 때 그 사람들은 줄에서도 빠지고 입장도 못 한 채 사라진다. 스크립트 안에서 옮기면 워커가 언제 죽든 Redis에는 옮기기 전이거나 옮긴 뒤의 상태만 남는다. 다른 워커가 다음 차례에 돌면서 현재 active 인원을 기준으로 다시 계산하니 복구 작업도 필요 없다. 스크립트 중간에 에러가 나도 DB 트랜잭션처럼 롤백되지 않아서 이미 실행한 쓰기는 그대로 남는다.
+
+다만 이 스크립트를 실행하는 동안에는 Redis의 다른 명령이 전부 기다리니 한 번에 꺼내는 수에 상한을 둬야 한다. 만료 정리도 마찬가지다. 앞사람들의 권한이 한꺼번에 끝나면 ZRANGEBYSCORE와 HDEL이 그 수만큼 돈다. 그래서 정리할 인원에도 상한을 두고 남은 사람은 다음 차례로 넘긴다. 덜 치운 만료자가 ZCARD에 잡혀서 그 회차에는 조금 덜 들여보낼 뿐 인원을 넘겨 들이지는 않는다.
+
+### 초당 허용량을 세는 방법
+
+위 스크립트는 초 단위 고정 윈도우로 셌는데 토큰 버킷이나 슬라이딩 윈도우로 세는 방법도 있다.
+
+| 방식            | 동작                                            | 걸리는 점                                                  |
+| --------------- | ----------------------------------------------- | ---------------------------------------------------------- |
+| 고정 윈도우     | 이번 초에 들어간 인원을 센다                    | 0.9초에 100명, 1.0초에 100명이 들어가면 0.1초 사이에 200명 |
+| 토큰 버킷       | 일정 속도로 허용량을 채우고 입장할 때 꺼내 쓴다 | 평균 속도는 지키지만 쌓인 만큼 순간적으로 몰릴 수 있다     |
+| 슬라이딩 윈도우 | 최근 1초를 계속 움직이며 센다                   | 정확한 대신 기록할 게 많다                                 |
+
+예매 서버가 짧은 순간의 몰림까지 견디기 어렵다면 슬라이딩 윈도우나 더 촘촘한 입장 간격을 쓴다. 어느 방식이든 확인과 차감은 waiting에서 active로 옮기는 같은 스크립트 안에서 한다. 따로 하면 앞에서 본 초과 입장이 속도 제한에서 다시 생긴다.
+
+### 무엇을 한 스크립트로 묶을까
+
+모든 걸 거대한 스크립트 하나에 넣으면 Redis가 그만큼 오래 멈춘다. 같이 바뀌어야 정합성이 맞는 것끼리만 묶는다.
+
+| 스크립트  | 함께 묶는 것                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------------------- |
+| 등록      | 이미 입장했는지 확인, 중복 등록 확인, 순번 발급, waiting 추가                                                 |
+| 입장      | 만료된 active 정리, 현재 인원과 초당 허용량 확인, waiting에서 꺼내 active에 추가, 입장 정보 생성, 허용량 차감 |
+| 토큰 발급 | active 확인, 기존 admission 확인, 있으면 기존 토큰 반환 없으면 새로 저장                                      |
+| heartbeat | admission ID 확인, 기존 만료 시각 확인, 새 만료 시각 계산과 갱신                                              |
+| 회수      | admission ID 확인, active 제거, 토큰 무효화                                                                   |
+
+같은 Redis 노드 안에서 끝나는 일이라면 이렇게 스크립트로 묶는 것으로 충분하고 분산 락을 따로 잡을 필요는 없다. 반대로 DB의 좌석 상태, PG 호출, 저장소 여러 곳에 걸친 변경은 스크립트가 지켜주지 못하니 각자의 방법으로 지켜야 한다.
+
+## 5. 입장했다고 알려준다
+
+워커가 이번 초에 100명을 active로 옮겼다. 이 100명에게 어떻게 알릴까. 워커가 100명의 HTTP 연결을 찾아가서 응답할 수는 없다. 워커는 HTTP 요청을 받는 서버가 아니고 그 사람들이 어느 서버에 연결돼 있는지도 모른다.
+
+워커는 Redis 상태만 바꾸고 사용자가 몇 초마다 자기 상태를 물어보게 한다.
+
+```json
+{ "status": "WAITING", "aheadCount": 500, "retryAfterSeconds": 5 }
+```
+
+```json
+{ "status": "ADMITTED", "entryToken": "c5f1...e09a", "expiresIn": 300 }
+```
+
+상태 판단에는 waiting과 active를 둘 다 봐야 한다.
+
+| waiting에 있음 | active에 유효하게 있음 | 상태                         |
+| -------------- | ---------------------- | ---------------------------- |
+| O              | X                      | 대기 중                      |
+| X              | O                      | 입장                         |
+| X              | X                      | 미등록, 만료, 또는 권한 없음 |
+| O              | O                      | 있으면 안 되는 상태          |
+
+waiting에 없다는 것만으로는 입장했다고 볼 수 없다. 만료돼서 지워졌거나 애초에 등록한 적이 없을 수도 있다. active에 만료 전 score로 있어야 입장한 것이다. 두 키를 따로 조회하면 그 사이에 워커가 사용자를 옮겨서 양쪽 다 없는 것으로 보일 수 있으니 조회도 스크립트 하나로 하는 편이 안전하다.
+
+알리는 방법으로는 polling 외에 SSE와 WebSocket이 있다.
+
+| 방식      | 좋은 점                                                            | 걸리는 점                                                       |
+| --------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Polling   | 단순하고 기존 HTTP 인프라 그대로, 연결이 끊겨도 다음 요청으로 복구 | 사람이 많으면 조회 트래픽이 커진다                              |
+| SSE       | 서버가 바로 알려줄 수 있다                                         | 긴 연결을 유지해야 하고 서버가 죽으면 재연결과 상태 복구가 필요 |
+| WebSocket | 양방향 실시간                                                      | 순번 하나 알려주기엔 연결 관리 비용이 크다                      |
+
+대기열에서 몇 초 늦게 알게 되는 건 큰 문제가 아니어서 polling으로 시작해도 충분하다. 바로 알려주는 게 중요해지면 SSE를 붙인다. 그때도 최종 판단은 Redis의 상태로 한다. 밀어준 메시지가 유실되더라도 다음 조회에서 같은 답이 나와야 한다. polling을 쓰면 주기에 따라 대기열 서버가 받는 요청 수가 정해진다.
+
+| 10만 명 기준 polling 주기 | 대기열 서버가 받는 요청 |
+| ------------------------- | ----------------------: |
+| 1초                       |             100,000 RPS |
+| 5초                       |              20,000 RPS |
+| 10초                      |              10,000 RPS |
+| 30초                      |            약 3,333 RPS |
+
+예매 서버를 보호하려고 만든 대기열이 자기가 먼저 무너질 수 있으니 서버가 retryAfterSeconds로 다음 조회 시점을 정해준다. 순번이 먼 사람은 20초, 30초 뒤에 오라고 하고 입장이 가까워지면 2초, 5초로 줄인다. 여기에 약간의 무작위 지연을 섞어 같은 순간에 몰리지 않게 하고 사용자별 조회 횟수에도 제한을 건다. 순번이 아주 먼 사람에게는 숫자를 근사치로 보여줘도 된다. 3만 2,417번째와 3만 2,400번째의 차이는 사용자에게 의미가 없다.
+
+### 입장했는데 아직 모르고 있으면
+
+워커가 사용자를 active로 옮기는 순간부터 만료 시계가 돈다. 30초 뒤에 오라고 안내받은 사람이 있고 idle 만료도 30초라면 그 사람은 입장했다는 걸 알기도 전에 권한을 잃을 수 있다. 주기 조절과 만료가 여기서 부딪힌다. 입장이 가까운 사람은 2초, 5초마다 오니 대부분은 괜찮지만 안내한 주기는 예상일 뿐이다. 앞사람들의 권한이 한꺼번에 만료되면 입장 속도가 갑자기 빨라져서 30초 주기로 오던 사람의 차례가 그 사이에 온다.
+
+입장 직후의 만료는 그 뒤의 만료와 다르게 잡는다. 4장 스크립트는 active에 넣을 때 idle 만료 대신 첫 조회 유예를 쓴다. 가장 긴 polling 주기보다 넉넉하게, 예를 들어 60초다. 사용자가 상태를 조회해서 토큰을 받아 가는 순간 발급 스크립트가 만료 시각을 idle 만료 기준으로 바꾼다. 아직 토큰을 받아 가지 않은 사람도 최대 동시 인원에 포함된다. 빼면 그 사이에 다른 사람을 더 들여서 결국 인원을 넘긴다. 상태를 입장 허가와 실제 활동으로 나눠 따로 관리하는 방법도 있는데 여기서는 만료 시각만 다르게 줘서 같은 효과를 낸다.
+
+### 입장 토큰
+
+입장 토큰은 이 polling 응답으로 받는다. 이후 예매 API를 부를 때마다 로그인 토큰과 별도로 이 토큰을 보낸다.
+
+```http
+POST /api/concerts/1/reservations
+Authorization: Bearer {로그인 토큰}
+X-Entry-Token: {입장 토큰}
+```
+
+입장 토큰은 이 공연의 예매 화면에 지금 들어와도 되는지를 확인하는 용도라 누구인지를 말하는 로그인 토큰과 섞지 않는다. 섞으면 입장 권한이 끝날 때 로그인까지 끊어야 하는 이상한 상황이 생긴다. 응답 본문 대신 HttpOnly, Secure 쿠키로 줄 수도 있는데 그러면 SameSite와 CSRF, 쿠키 도메인과 경로까지 같이 챙겨야 한다.
+
+토큰 형식은 Redis 조회를 얼마나 줄일지와 회수가 얼마나 쉬운지를 놓고 고른다.
+
+| 형식          | 좋은 점                                       | 걸리는 점                        |
+| ------------- | --------------------------------------------- | -------------------------------- |
+| JWT           | 서명만으로 검증하니 Redis 조회를 줄일 수 있다 | 만료 전에 강제로 회수하기 어렵다 |
+| 무작위 문자열 | Redis에서 바로 회수하고 상태를 바꿀 수 있다   | 검증할 때마다 Redis를 조회한다   |
+
+JWT를 써도 입장 권한이 아직 살아 있는지 정확히 알려면 결국 Redis의 active를 봐야 한다. 그러면 JWT의 장점이 크지 않아서 여기서는 충분히 긴 무작위 문자열을 발급하고 Redis에서 조회한다. 토큰은 사용자, 공연, admission ID와 묶어 두고 다른 사람이 가져다 쓰지 못하게 한다.
+
+사용자가 상태를 조회했을 때 active에 유효하게 있으면 발급 스크립트가 토큰을 내준다.
+
+```lua
+-- KEYS[1] active, KEYS[2] admission
+-- ARGV[1] userId, ARGV[2] 새 토큰 후보, ARGV[3] idle 만료(ms), ARGV[4] 최대 체류(ms)
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local expiresAt = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not expiresAt or tonumber(expiresAt) <= now then
+  return {0}                                 -- 입장 권한이 없거나 이미 만료됐다
+end
+local admissionId = redis.call('HGET', KEYS[2], ARGV[1] .. ':id')
+if not admissionId then
+  return {0}
+end
+
+local token = redis.call('HGET', KEYS[2], ARGV[1] .. ':token')
+if token then
+  return {1, admissionId, token, expiresAt}  -- 다시 조회: 같은 토큰, 만료 시각은 그대로
+end
+
+-- 처음 발급: 토큰을 저장하고 첫 조회 유예를 idle 만료로 바꾼다. 절대 만료는 넘지 않는다
+local admittedAt = tonumber(redis.call('HGET', KEYS[2], ARGV[1] .. ':at'))
+local nextExpiry = math.min(now + tonumber(ARGV[3]), admittedAt + tonumber(ARGV[4]))
+redis.call('HSET', KEYS[2], ARGV[1] .. ':token', ARGV[2])
+redis.call('ZADD', KEYS[1], 'XX', nextExpiry, ARGV[1])
+return {1, admissionId, ARGV[2], nextExpiry}
+```
+
+Lua의 난수는 토큰으로 쓰기에는 예측이 쉬운 편이라 토큰 문자열은 대기열 서버가 안전한 난수로 만들어 넘긴다. 이미 토큰이 있으면 넘긴 후보는 버리고 저장된 토큰을 돌려준다.
+
+만료 시각은 heartbeat가 올 때만 뒤로 밀고 상태를 다시 조회할 때는 바꾸지 않는다. 조회만으로 만료가 늘어나면 polling이 heartbeat 노릇을 하는 셈이라 6장에서 따로 둔 heartbeat 검증을 거치지 않아도 권한이 이어진다. 첫 발급 때 idle 만료로 바꾸는 계산에도 절대 만료를 같이 걸어 둬야 입장하고 한참 뒤에 토큰을 받아 간 사람이 5분을 넘겨 머무르지 못한다.
+
+Gateway가 여러 대여도 1,000명은 시스템 전체를 합쳐서 세고 판단은 Redis 한 곳을 기준으로 한다. Gateway는 로그인 사용자, 토큰의 유효성, 토큰의 사용자와 공연이 요청과 일치하는지, admission ID가 현재 것인지, active에서 아직 만료되지 않았는지를 보고 하나라도 어긋나면 예매 서버로 넘기지 않는다. 예매 서버에 Gateway 없이 바로 붙는 경로는 네트워크에서 막고 좌석 선점처럼 중요한 API는 예매 서버에서도 한 번 더 확인한다.
+
+### 응답이 유실되면
+
+<div style={{ margin: "1.5rem 0" }}>
+  <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>
+    입장 토큰 응답이 사라질 때
+  </div>
+  <div
+    style={{
+      display: "grid",
+      gridTemplateColumns: "repeat(4, 1fr)",
+      gap: "6px 8px",
+    }}
+  >
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      사용자
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      Gateway
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      대기열 서버
+    </div>
+    <div
+      style={{
+        gridColumn: "4",
+        gridRow: "1",
+        fontSize: "12px",
+        fontWeight: 700,
+        textAlign: "center",
+        borderBottom: "2px solid #94a3b8",
+        paddingBottom: "4px",
+      }}
+    >
+      Redis
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "2",
+        background: "#2563eb",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      1. 상태 조회 (polling)
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "3",
+        background: "#2563eb",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      2. ACTIVE 확인 · 토큰 발급
+    </div>
+    <div
+      style={{
+        gridColumn: "4",
+        gridRow: "4",
+        background: "#16a34a",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      3. admission과 토큰 저장
+    </div>
+    <div
+      style={{
+        gridColumn: "2",
+        gridRow: "5",
+        background: "#dc2626",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      4. 응답 전에 Gateway 장애
+    </div>
+    <div
+      style={{
+        gridColumn: "1",
+        gridRow: "6",
+        background: "#64748b",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      5. 다른 Gateway로 다시 조회
+    </div>
+    <div
+      style={{
+        gridColumn: "3",
+        gridRow: "7",
+        background: "#16a34a",
+        color: "#fff",
+        borderRadius: "4px",
+        padding: "4px 8px",
+        fontSize: "12px",
+        lineHeight: 1.4,
+      }}
+    >
+      6. 같은 admission의 토큰을 그대로 반환
+    </div>
+  </div>
+  <p style={{ fontSize: "13px", opacity: 0.7, marginTop: "0.5rem" }}>
+    입장 권한은 Redis에 남아 있다. 재요청이 새 자리를 잡지 않고 기존 권한을
+    돌려받으면 응답이 사라져도 손해가 없다.
+  </p>
+</div>
+
+토큰을 발급해서 Redis에 저장까지 했는데 응답이 사용자에게 가기 전에 Gateway가 죽었다. 사용자는 아무것도 못 받았으니 다시 물어본다. 이때 새 토큰을 만들어 저장하면 자리가 늘지는 않지만 처음 발급한 토큰과 Redis에 저장된 토큰이 어긋난다. 첫 응답이 늦게라도 도착하면 거기 담긴 토큰은 갑자기 쓸 수 없게 된다. 다른 탭이 먼저 받아 간 토큰도 마찬가지다. 그래서 다시 물어볼 때까지 기존 권한이 만료되지 않았다면 사용자와 공연, admission ID로 기존 권한을 찾아 같은 토큰을 돌려준다. 위의 발급 스크립트가 이미 있는 토큰을 그대로 돌려주는 것도 이 때문이다. 응답 유실과 멱등성은 [Kafka 글](/blog/kafka-outbox)에서도 다뤘다. Gateway와 대기열 서버가 상태를 들고 있지 않으니 아무 서버로 다시 들어와도 같은 답이 나온다.
+
+## 6. 입장 권한 만료
+
+입장한 사용자가 브라우저를 닫았다. 서버는 이걸 알 수 있을까. 정확히는 모른다. beforeunload나 pagehide 이벤트는 전달이 보장되지 않고 WebSocket 연결이 끊긴 것도 탭을 닫은 건지 지하철이 터널에 들어간 건지 구분이 안 된다.
+
+종료를 감지하는 대신 입장 권한에 유효기간을 건다. 클라이언트가 10초마다 heartbeat를 보내면 만료 시각을 뒤로 민다. 30초 동안 아무 소식이 없으면 권한이 끝나고 다음 워커 실행 때 그 자리가 다음 사람에게 간다. 분산 시스템에서는 이걸 리스라고 부른다.
+
+Sorted Set은 멤버마다 TTL을 걸 수 없다. 대신 active의 score를 만료 시각으로 뒀으니 4장 스크립트의 만료 정리 부분에서 score가 현재 시각보다 작은 멤버를 골라내기만 하면 만료된 사람이 빠진다. 워커가 아직 정리하지 않았더라도 Gateway는 score와 현재 시각을 비교해서 이미 만료된 토큰을 막아야 한다. 입장 정보는 공연별 hash 하나에 필드로 들어 있어서 키 TTL로 지울 수 없다. 그래서 4장 스크립트와 회수 스크립트는 active에서 사용자를 뺄 때 입장 정보 필드도 같이 지운다.
+
+heartbeat만 두면 탭을 켜 두고 자리를 비운 사람이나 스크립트로 heartbeat만 보내는 사람이 자리를 계속 차지한다. 이걸 막으려고 만료를 둘로 나눈다. 하나는 idle 만료로 마지막 활동으로부터 30초가 지나면 끝난다. 다른 하나는 절대 만료로 처음 입장한 시각으로부터 5분이 지나면 heartbeat와 상관없이 끝난다.
+
+```lua
+-- KEYS[1] active, KEYS[2] admission
+-- ARGV[1] userId, ARGV[2] admissionId, ARGV[3] idle 만료(ms), ARGV[4] 최대 체류(ms)
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local expiresAt = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not expiresAt or tonumber(expiresAt) <= now then
+  return 0                                   -- 이미 만료된 권한은 살리지 않는다
+end
+if redis.call('HGET', KEYS[2], ARGV[1] .. ':id') ~= ARGV[2] then
+  return 0                                   -- 예전 입장의 토큰으로 갱신하려는 경우
+end
+
+local admittedAt = tonumber(redis.call('HGET', KEYS[2], ARGV[1] .. ':at'))
+local nextExpiry = math.min(now + tonumber(ARGV[3]), admittedAt + tonumber(ARGV[4]))
+redis.call('ZADD', KEYS[1], 'XX', nextExpiry, ARGV[1])
+return nextExpiry
+```
+
+ZADD의 XX 옵션은 이미 있는 멤버만 갱신한다. 하지만 XX만으로는 만료됐지만 아직 정리되지 않은 멤버가 되살아나는 걸 막지 못하니 현재 score를 먼저 확인한다.
+
+새로고침과 종료는 같은 방식으로 다룬다. 새로고침한 사람은 토큰을 그대로 들고 몇 초 안에 돌아와 heartbeat를 다시 보내니 권한이 이어진다. 브라우저를 닫은 사람은 30초 뒤에 자리가 빈다. 모바일 브라우저는 백그라운드에서 타이머를 멈추기도 하니 idle 만료를 너무 짧게 잡으면 앱을 잠깐 전환한 사람까지 쫓겨난다.
+
+권한이 끝나면 새 좌석 선점만 막고 로그아웃까지 시키지는 않는다. 이미 진행 중인 결제는 결제 상태를 따라 끝까지 처리한다.
+
+## 7. 대기열이 지켜주지 않는 것
+
+여기까지 만들면 유효한 입장 권한을 가진 사람은 최대 1,000명으로 묶인다. 다만 대기열이 막지 못하는 것들이 남는다.
+
+### 입장 인원은 요청 수가 아니다
+
+1,000명이 각자 초당 다섯 번씩 좌석 조회를 누르면 5,000 RPS다. 입장 제한은 분산 세마포어와 비슷해도 실제로 처리 중인 요청 수까지 세지는 못한다. 입장 권한이 끝나기 직전에 시작된 요청은 권한이 끝난 뒤에도 돌고 있다. 그래서 동시 입장 인원과 초당 입장 인원 말고도 사용자별 요청량, 전체 요청량, DB 커넥션 풀, 좌석 선점과 결제 처리량을 따로 봐야 한다.
+
+몇 명을 들일지는 부하 테스트로 정한다. 응답 시간, 오류율, CPU, DB 사용량을 보면서 입장 속도를 조절한다. 평균 동시 인원은 입장 속도에 평균 체류 시간을 곱한 값과 비슷하다. 초당 100명을 들이고 평균 3분을 머문다면 안에는 평균 18,000명이 있으려 할 테니 최대 1,000명 제한에 곧바로 걸리고 실제 입장 속도는 초당 5명 남짓으로 떨어진다.
+
+### 입장은 좌석이 아니다
+
+대기열을 통과한 1,000명 중 수십 명이 같은 좌석을 누른다. 좌석은 DB에서 조건부 UPDATE로 한 명만 가져가게 한다.
+
+```sql
+UPDATE seat SET status = 'HELD', held_by = :userId, held_until = :until
+WHERE seat_id = :seatId AND status = 'AVAILABLE';
+-- 영향받은 행이 1이면 선점 성공, 0이면 이미 누가 가져갔다
+```
+
+낙관적 락이나 비관적 락, 유니크 제약으로 풀어도 된다. 어느 쪽이든 좌석의 최종 상태는 Redis에 맡기지 않고 DB가 지킨다.
+
+선점한 좌석에도 만료가 있어서 결제하지 않으면 다시 풀린다. 좌석은 AVAILABLE, HELD, PAYING, SOLD 순서로 넘어간다. 결제가 진행 중인 PAYING 좌석을 시간만 보고 풀면 결제는 성공했는데 좌석은 다른 사람에게 팔리는 일이 생긴다. 그래서 상태 전이도 조건부 UPDATE로 하고 만료 배치는 PAYING인 좌석을 건드리지 않는다. PG 응답이 모호하면 좌석을 쥔 채 PG에 거래를 조회해서 결과를 확정한다. 결제 승인과 취소는 멱등 키로 보내고 PG를 부르는 동안에는 DB 트랜잭션과 좌석 락을 잡고 있지 않는다. [아키텍처 글](/blog/architecture-layers)의 결제 취소도 같은 구조였다. 금액을 먼저 예약하고 PG 결과가 모호하면 예약을 쥔 채 기다렸다.
+
+입장 권한의 만료와 좌석 선점의 만료는 서로 다른 시계로 관리하니 입장 권한이 끝나도 진행 중인 결제는 그대로 이어진다.
+
+## 8. Redis에 장애가 나면
+
+### 원자성과 내구성은 다른 문제다
+
+Lua 스크립트가 끝났어도 Redis 프라이머리가 복제 전에 죽으면 그 입장 처리는 사라질 수 있다. 장애 조치 뒤에 active에 있던 사람이 사라지거나 waiting 순서가 몇 초 전으로 돌아간다. [분산 락 글](/blog/distributed-lock)에서 Redis 장애 조치로 락이 사라지던 일이 입장 처리에서도 일어난다.
+
+| 대응                               | 남는 위험                                              |
+| ---------------------------------- | ------------------------------------------------------ |
+| 복제와 Sentinel, Cluster 장애 조치 | 비동기 복제라 복제 전 쓰기는 잃을 수 있다              |
+| RDB 스냅숏                         | 마지막 스냅숏 이후는 잃는다                            |
+| AOF everysec                       | 보통 최근 1초 정도를 잃을 수 있다                      |
+| AOF always                         | 덜 잃는 대신 쓰기가 느려진다                           |
+| WAIT로 복제 확인                   | 복제본이 받았는지 확인할 뿐 무손실을 보장하지는 않는다 |
+
+대기 순서가 한 건도 틀리면 안 되는 요구라면 Redis만 원본으로 두는 설계를 다시 봐야 한다. 다른 길은 내구성 있는 저장소를 원본으로 두고 Redis를 조회와 입장 제어용으로 쓰는 것이다. 그러면 DB와 Redis에 이중으로 쓰는 문제가 생기고 [Kafka 글](/blog/kafka-outbox)의 Outbox, 이벤트 재생, 멱등 처리가 다시 등장한다. 어디까지 갈지는 순서가 틀렸을 때 치르는 비용과 그걸 막는 설계의 비용을 놓고 정한다. 그만큼의 비용을 들이지 않기로 했다면 장애 조치 뒤 입장 상태가 불확실할 때 신규 입장을 잠시 멈추고 상태를 확인한 뒤 다시 여는 선에서 타협할 수 있다.
+
+### Redis에 접속할 수 없을 때
+
+Redis에 아예 닿지 못하면 Gateway는 입장 토큰을 검증할 수 없으니 요청을 통과시킬지 막을지 정해야 한다.
+
+| 선택 | 결과                                                                 |
+| ---- | -------------------------------------------------------------------- |
+| 통과 | 대기 중이던 10만 명이 한꺼번에 예매 서버로 몰리고 연쇄 장애로 번진다 |
+| 차단 | 신규 예매가 잠시 멈추지만 예매 서버는 살아남는다                     |
+
+예매 서버가 살아남아야 하니 티켓팅에서는 신규 입장과 신규 예매를 막는 쪽을 기본으로 한다. 다만 PG 웹훅과 결제 결과 조회처럼 이미 진행 중인 흐름은 입장 권한과 분리해서 계속 통과시킨다. 이걸 같이 막으면 결제는 됐는데 주문이 확정되지 않는 사람이 생긴다.
+
+### 공연 하나에 몰리면
+
+Redis Cluster에서도 Lua 스크립트는 쓸 수 있다. 다만 한 스크립트가 만지는 키는 같은 해시 슬롯에 있어야 한다. 키 이름의 공연 ID를 중괄호로 감싸 두면 중괄호 안의 값으로 슬롯이 정해져 한 공연의 키가 한 노드에 모인다.
+
+```
+queue:{concert-1}:waiting
+queue:{concert-1}:active
+queue:{concert-1}:sequence
+queue:{concert-1}:rate
+queue:{concert-1}:admission
+queue:{concert-1}:admission-seq
+```
+
+공연이 여러 개면 노드가 나눠 맡는다. 그런데 인기 공연 하나에 수십만 명이 몰리면 그 공연의 waiting이 있는 노드 하나에 조회와 쓰기가 몰린다. Sorted Set 하나는 여러 노드로 나뉘지 않으니 Cluster를 늘려도 이 문제는 그대로다.
+
+먼저 할 일은 요청 수를 줄이는 것이다. 5장의 polling 주기 조절과 근사 순번에 조회 결과 캐싱을 더한다. 대기열을 여러 개로 나누는 건 마지막 수단이다. 나누는 순간 전체에서 내가 몇 번째인지, 누가 먼저 왔는지를 정확히 계산하기 어려워진다. 단일 Sorted Set으로 버틸 수 있는지 부하 테스트부터 해본다.
+
+## 9. Kafka로 만들면 안 될까
+
+Kafka는 처리량이 높고 메시지가 남고 다시 읽을 수 있다. 줄 세우기라는 말만 보면 잘 맞아 보인다. 그런데 대기열에 필요한 건 특정 사용자의 지금 순위, 특정 사용자 빼기, 입장했는지 확인, 만료 관리, 요청마다의 권한 검증이다. Kafka는 로그를 앞에서부터 읽는 구조라 이런 사용자별 조회와 중간 삭제에 맞지 않는다. 순서도 파티션 안에서만 보장되니 전체 대기 순서를 지키려면 파티션을 하나로 두거나 따로 설계해야 한다.
+
+그래서 실시간 대기열 상태는 Redis Sorted Set에 두고 Kafka는 입장과 예매 이벤트를 남겨 나중에 처리하는 데 쓴다.
+
+## 10. 장애 상황별 정리
+
+앞에서 다룬 대응을 장애 상황마다 한 줄씩 모았다.
+
+| 상황                  | 대응                                            |
+| --------------------- | ----------------------------------------------- |
+| Gateway 장애          | 다른 Gateway로 재시도, 상태는 Redis에 있다      |
+| 대기열 서버 장애      | 다른 서버가 Redis에서 상태를 읽는다             |
+| 워커 장애             | 다음 워커가 현재 active 인원 기준으로 다시 계산 |
+| 응답 유실             | 같은 admission의 토큰을 다시 돌려준다           |
+| 중복 등록             | 사용자와 공연 기준으로 기존 순번 반환           |
+| 중복 토큰 발급        | admission ID 기준으로 기존 권한 유지            |
+| 브라우저 종료         | heartbeat가 끊기면 idle 만료                    |
+| 새로고침, 일시적 끊김 | 기존 토큰 유지, 만료 전에 돌아오면 이어진다     |
+| 입장 권한 만료        | active에서 제거, Gateway에서 차단               |
+| Redis 장애 조치       | 신규 입장 일시 중단, 상태 확인 후 재개          |
+| Redis 접속 불가       | 신규 입장과 예매 차단, 결제 흐름만 통과         |
+| 좌석 동시 선점        | DB 조건부 UPDATE와 제약 조건                    |
+| 결제 응답 유실        | PG 거래 조회와 멱등 키                          |
+
+## 마무리
+
+사용자 한 명을 따라가 보니 계속 무언가를 나누고 있었다. 줄 서는 순서를 waiting에 두고 들어갈 권리를 active에 뒀다. 입장은 워커가 Redis 상태만 바꿔서 처리하고 그 결과는 사용자가 몇 초마다 물어봐서 알게 했다. 입장 권한의 만료는 Redis가 관리하고 좌석 선점의 만료는 DB가 관리했다. 그렇게 각각을 어디에 두고 누가 바꾸는지 정한 뒤 동시에 바뀌어야 하는 것들만 Lua 스크립트 하나로 묶었다.
+
+원자성과 내구성과 가용성도 나눠서 봐야 했다. Lua 스크립트는 끼어들기를 막아 주지만 Redis가 사라지는 것까지 막지는 못하니 그때 문을 열지 닫을지도 정해 둬야 했다. 대기열은 예매 서버 입구까지 맡았고 그 안의 좌석과 결제는 DB와 멱등성으로 따로 지켰다.
