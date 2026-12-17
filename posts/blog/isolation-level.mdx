@@ -1,0 +1,280 @@
+---
+title: 격리 수준과 MVCC, 트랜잭션은 어떤 데이터를 보는가
+date: 2026-12-17
+description: 리프레시 토큰 갱신 요청 두 개가 동시에 들어오는 상황을 따라가며 MVCC와 스냅샷, 격리 수준별 이상 현상, MySQL과 PostgreSQL의 REPEATABLE READ 차이, Serialization Failure를 정리한다.
+thumbnailUrl: /posts/thumbnail/Java.png
+---
+
+![](/posts/thumbnail/Java.png)
+
+사용자가 브라우저 탭 두 개를 열어 두고 있다. 액세스 토큰이 만료되자 두 탭이 거의 같은 순간에 같은 리프레시 토큰으로 갱신을 요청한다. 서버는 두 요청을 서로 다른 트랜잭션에서 처리한다. 두 트랜잭션은 토큰 테이블에서 무엇을 보게 될까.
+
+답은 격리 수준에 따라 달라지고, 같은 격리 수준이라도 MySQL과 PostgreSQL에서 달라진다. 이 글은 그 차이를 정리한다. MySQL 8.4와 PostgreSQL 18을 Docker로 띄워 두 세션을 동시에 돌려 보고, 그 결과를 함께 적었다. 세 편으로 이어지는 글의 첫 번째로, 다음 글에서는 JPA 영속성 컨텍스트가 그 위에 한 겹 더 얹는 것을, 마지막 글에서는 무엇을 어떤 단위로 잠글지를 다룬다.
+
+## 1. 예시: 토큰 패밀리와 갱신
+
+로그인 한 번이 패밀리 하나가 된다. 노트북에서 로그인하면 패밀리 A, 폰에서 로그인하면 패밀리 B다. 토큰을 갱신할 때마다 같은 패밀리 안에서 R1을 쓰고 R2를 받고, R2를 쓰고 R3를 받는다. 이미 쓴 토큰이 다시 들어오면 탈취된 것으로 보고 그 패밀리를 폐기한다. 노트북 패밀리를 폐기해도 폰 패밀리는 살아 있다.
+
+```sql
+CREATE TABLE token_family (
+  id         BIGINT PRIMARY KEY,
+  member_id  BIGINT NOT NULL,
+  revoked    BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE refresh_token (
+  token      VARCHAR(64) PRIMARY KEY,
+  family_id  BIGINT NOT NULL,
+  used       BOOLEAN NOT NULL DEFAULT FALSE
+);
+```
+
+갱신 로직을 가장 단순하게 쓰면 이렇다.
+
+```sql
+-- 1. 토큰 상태 확인
+SELECT used FROM refresh_token WHERE token = 'R1';
+-- 2. used = false면 사용 처리하고 새 토큰 발급
+UPDATE refresh_token SET used = TRUE WHERE token = 'R1';
+INSERT INTO refresh_token (token, family_id) VALUES ('R2', 10);
+-- used = true였다면 재사용으로 보고 패밀리 폐기
+```
+
+탭 두 개가 동시에 R1을 보내면 두 트랜잭션이 모두 1번에서 used = false를 볼 수 있다. 그러면 R2와 R2'가 둘 다 발급되고 패밀리가 두 갈래로 나뉜다. 반대로 한쪽이 used = true를 보면 정상 사용자의 패밀리가 탈취로 판정돼 폐기된다. 어느 쪽이 일어나는지는 두 트랜잭션이 무엇을 보느냐에 달렸다.
+
+## 2. MVCC와 스냅샷
+
+MySQL InnoDB와 PostgreSQL은 둘 다 MVCC로 동시성을 다룬다. 행을 고쳐도 변경 전후의 논리적인 행 버전을 함께 유지하고, 읽는 트랜잭션은 자기에게 보여야 할 버전을 골라 읽는다. 그래서 락을 잡지 않는 일반 읽기와 행 쓰기는 서로를 기다리게 하지 않는다.
+
+옛 버전을 어디에 두는지는 다르다. InnoDB는 행에는 최신 버전만 두고 이전 값을 undo log에 남긴다. 옛 버전이 필요한 트랜잭션은 undo log를 거슬러 올라가 복원한다. PostgreSQL은 테이블 안에 버전마다 행을 따로 두고 각 행에 만든 트랜잭션과 지운 트랜잭션의 ID를 적는다. 더 이상 아무도 보지 않는 옛 행은 VACUUM이 치운다.
+
+어떤 버전이 보이는지를 정하는 기준이 스냅샷이다. InnoDB에서는 read view라고 부른다. 스냅샷에는 트랜잭션 ID의 범위와 그 시점에 진행 중이던 트랜잭션처럼 어떤 버전이 보이는지 판단할 정보가 들어 있다. 트랜잭션은 스냅샷을 찍은 시점에 커밋돼 있던 변경을 보고, 그 뒤에 커밋된 변경이나 아직 커밋되지 않은 다른 트랜잭션의 변경은 보지 않는다. 단, 현재 트랜잭션이 직접 수행한 변경은 커밋 여부와 관계없이 볼 수 있다.
+
+```sql
+BEGIN;
+SELECT used FROM refresh_token WHERE token = 'R1';  -- false
+UPDATE refresh_token SET used = TRUE WHERE token = 'R1';
+SELECT used FROM refresh_token WHERE token = 'R1';  -- true (내가 고친 값)
+```
+
+스냅샷으로 읽는 일반 SELECT를 InnoDB는 consistent read라고 부른다. 락을 잡지 않으니 다른 트랜잭션이 같은 행을 고치고 있어도 기다리지 않는다.
+
+## 3. 스냅샷은 언제 찍히는가
+
+일반 SELECT 관점에서 READ COMMITTED와 REPEATABLE READ의 가장 큰 차이는 스냅샷을 언제 찍느냐다.
+
+| 격리 수준 | 스냅샷을 찍는 시점 | 결과 |
+|---|---|---|
+| READ COMMITTED | 문장마다 새로 | 같은 SELECT를 두 번 하면 그 사이에 커밋된 변경이 두 번째에 보인다 |
+| REPEATABLE READ | 트랜잭션 안에서 한 번. 정확한 시점은 DB마다 다르다 | 트랜잭션이 끝날 때까지 같은 스냅샷을 본다 |
+
+REPEATABLE READ의 스냅샷은 일반적으로 BEGIN 시점에 생기지 않는다. 확정되는 시점은 두 DB가 다르다.
+
+| DB | REPEATABLE READ 스냅샷이 확정되는 시점 |
+|---|---|
+| MySQL InnoDB | 트랜잭션의 첫 consistent read, 즉 락을 잡지 않는 첫 일반 SELECT |
+| PostgreSQL | 트랜잭션 제어문이 아닌 첫 문장. 첫 문장이 UPDATE여도 그때 확정된다 |
+
+InnoDB에서 FOR UPDATE나 UPDATE 같은 locking read는 일반 SELECT가 쓸 스냅샷을 만들지 않는다. 트랜잭션을 UPDATE로 시작했다면 그 뒤 첫 일반 SELECT에서 스냅샷이 생긴다. 어느 쪽이든 BEGIN 하고 한참 뒤에 첫 문장을 실행하면 그 사이에 커밋된 변경은 보인다. MySQL에서 BEGIN 시점에 바로 찍고 싶다면 START TRANSACTION WITH CONSISTENT SNAPSHOT을 쓴다.
+
+두 경우를 실제로 돌려 봤다. A는 REPEATABLE READ로 BEGIN 하고, 0.5초 뒤 B가 R1을 true로 바꿔 커밋한다. A는 1초 뒤에 R1을 조회한다.
+
+| A의 실행 순서 | MySQL 8.4 | PostgreSQL 18 |
+|---|---|---|
+| BEGIN, 1초 대기, SELECT R1 | true | true |
+| BEGIN, 다른 행 UPDATE, 1초 대기, SELECT R1 | true | false |
+
+첫 줄은 두 DB 모두 BEGIN 시점에 스냅샷을 찍지 않는다는 걸 보여준다. 둘째 줄에서 결과가 갈린다. PostgreSQL은 첫 문장인 UPDATE에서 스냅샷이 확정돼 그 뒤 커밋된 B의 변경을 보지 못한다. InnoDB는 UPDATE가 스냅샷을 만들지 않으니 1초 뒤의 첫 일반 SELECT에서 스냅샷이 생기고 B의 변경이 보인다.
+
+PostgreSQL로 이 실험을 할 때 대기를 SELECT pg_sleep(1)로 넣으면 결과가 false로 나온다. pg_sleep 호출도 트랜잭션 제어문이 아닌 문장이라 그 순간 스냅샷이 확정되기 때문이다. 대기는 psql 밖에서 넣어야 했다.
+
+기본 격리 수준도 다르다. MySQL과 MariaDB의 InnoDB는 REPEATABLE READ, PostgreSQL은 READ COMMITTED다. 같은 코드를 DB만 바꿔 돌리면 동작이 달라질 수 있다는 뜻이다.
+
+## 4. 격리 수준과 이상 현상
+
+SQL 표준은 격리 수준을 세 가지 이상 현상으로 정의한다.
+
+| 이상 현상 | 내용 |
+|---|---|
+| Dirty Read | 다른 트랜잭션이 아직 커밋하지 않은 값을 읽는다. 그 트랜잭션이 롤백하면 존재한 적 없는 값을 읽은 셈이 된다 |
+| Non-repeatable Read | 같은 행을 두 번 읽었는데 그 사이 다른 트랜잭션이 고치고 커밋해서 값이 달라진다 |
+| Phantom Read | 같은 조건으로 두 번 조회했는데 그 사이 다른 트랜잭션이 행을 추가하거나 지워서 결과 행의 집합이 달라진다 |
+
+표준이 허용하는 범위와 실제 DB의 동작은 차이가 있다.
+
+| 격리 수준 | 표준이 허용하는 것 | InnoDB 일반 SELECT | PostgreSQL |
+|---|---|---|---|
+| READ UNCOMMITTED | 세 가지 모두 | Dirty Read 발생 | READ COMMITTED와 똑같이 동작 |
+| READ COMMITTED | Non-repeatable, Phantom | 둘 다 발생 | 둘 다 발생 |
+| REPEATABLE READ | Phantom | 스냅샷이라 보이지 않음 | 스냅샷이라 보이지 않음 |
+| SERIALIZABLE | 없음 | 일반 SELECT도 공유 락을 잡음 | SSI로 충돌을 감지해 한쪽을 실패시킴 |
+
+READ UNCOMMITTED에서 InnoDB는 스냅샷을 쓰지 않고 행의 최신 버전을 그대로 읽는다. 커밋 전 값이 보이는 이유다. PostgreSQL은 이 수준을 지정해도 READ COMMITTED로 처리하므로 Dirty Read가 일어나지 않는다. 실무에서 READ UNCOMMITTED를 쓸 일은 거의 없다.
+
+표의 내용도 두 세션으로 확인했다.
+
+| 실험 | MySQL 8.4 | PostgreSQL 18 |
+|---|---|---|
+| A가 R1을 true로 바꾸고 커밋 전, B가 READ UNCOMMITTED로 조회. A는 나중에 롤백 | true. 롤백된 값을 읽었다 | false |
+| READ COMMITTED에서 R1을 두 번 조회, 그 사이 B가 true로 바꿔 커밋 | false, true | false, true |
+| READ COMMITTED에서 회원 7의 패밀리 수를 두 번 조회, 그 사이 B가 패밀리 추가 | 4, 5 | 4, 5 |
+| 같은 실험을 REPEATABLE READ로 | 4, 4 | 4, 4 |
+
+REPEATABLE READ에서 Phantom Read가 보이지 않는다는 건 일반 SELECT에 한한 이야기다. 표만 보면 두 DB의 REPEATABLE READ가 같아 보이지만, 행을 고치거나 잠그는 순간부터 동작이 갈린다.
+
+## 5. 같은 REPEATABLE READ, 다른 동작
+
+UPDATE와 DELETE, SELECT ... FOR UPDATE처럼 행을 고치거나 잠그는 문장은 스냅샷의 옛 버전을 고칠 수 없다. 고치려면 최신 버전을 봐야 한다. 이때 다른 트랜잭션이 스냅샷 이후에 그 행을 고치고 커밋했다면 어떻게 할지가 두 DB에서 다르다.
+
+### InnoDB는 최신 버전을 읽는다
+
+InnoDB는 이런 문장을 current read로 처리한다. 스냅샷과 상관없이 최신 커밋 버전을 읽고 그 행에 락을 잡는다. 그래서 같은 트랜잭션 안에서도 일반 SELECT와 FOR UPDATE가 다른 값을 돌려줄 수 있다.
+
+```sql
+-- 트랜잭션 A (REPEATABLE READ)
+SELECT used FROM refresh_token WHERE token = 'R1';            -- false
+                    -- 이 사이 트랜잭션 B가 used = true로 바꾸고 커밋
+SELECT used FROM refresh_token WHERE token = 'R1';            -- false (스냅샷)
+SELECT used FROM refresh_token WHERE token = 'R1' FOR UPDATE; -- true (최신)
+```
+
+MySQL 8.4에서 실제로 돌려 보면 세 조회가 차례로 0, 0, 1을 돌려준다.
+
+범위 조건으로 잠글 때는 next-key lock으로 행 사이의 간격까지 잠가 다른 트랜잭션이 그 범위에 행을 넣지 못하게 한다. 잠근 범위 안에서는 Phantom이 생기지 않는다.
+
+실험에서는 A가 회원 7의 패밀리를 FOR UPDATE로 잠근 동안 B가 INSERT를 시도했다. 회원 7의 패밀리를 넣는 INSERT는 A가 커밋할 때까지 1.5초를 기다렸다. 회원 8과 회원 5의 패밀리를 넣는 INSERT도 똑같이 기다렸다. 회원 7의 인덱스 항목 앞뒤 간격이 잠겨 그 간격에 들어갈 다른 회원의 행까지 막힌 것이다. 회원 100은 잠긴 간격 밖이라 바로 들어갔다. 간격 락은 잠그려는 대상보다 넓게 걸릴 수 있다.
+
+반대로 일반 SELECT와 UPDATE를 섞으면 스냅샷에 없던 행이 갑자기 보이기도 한다. 다른 트랜잭션이 커밋한 행을 UPDATE가 최신 버전으로 읽고 고치면, 그 행은 내 트랜잭션이 고친 행이 되므로 이후의 일반 SELECT에도 보인다.
+
+| A의 실행 순서 (REPEATABLE READ, 중간에 B가 회원 7의 패밀리 추가) | MySQL 8.4 | PostgreSQL 18 |
+|---|---|---|
+| 회원 7의 패밀리 수 조회 | 4 | 4 |
+| 회원 7의 패밀리 전체 UPDATE | Rows matched 5 | UPDATE 4 |
+| 다시 패밀리 수 조회 | 5 | 4 |
+
+InnoDB의 UPDATE는 B가 넣은 행까지 다섯 행을 고쳤고, 그 뒤 일반 SELECT에도 다섯 행이 보였다. PostgreSQL의 UPDATE는 스냅샷에 보이는 네 행만 고쳤다. 하나 더 알게 된 점은, InnoDB에서 UPDATE가 조건에 맞았더라도 값이 이미 같아 실제로 바뀌지 않은 행은 계속 보이지 않는다는 것이다. revoked를 원래 값과 같은 false로 UPDATE 했을 때는 Rows matched 5, Changed 0이었고 다시 조회한 결과도 4였다.
+
+### PostgreSQL은 에러를 낸다
+
+PostgreSQL의 REPEATABLE READ는 스냅샷을 끝까지 지킨다. 고치거나 잠그려는 행이 스냅샷 이후에 다른 트랜잭션에 의해 바뀌어 있으면 기다렸다가 에러를 낸다.
+
+```text
+ERROR:  could not serialize access due to concurrent update
+```
+
+SQLSTATE는 40001, serialization_failure다. 이 트랜잭션은 롤백하고 처음부터 다시 실행해야 한다. 스냅샷에 없던 값을 보여주느니 실패시키는 쪽을 택한 것이다. PostgreSQL에서는 이 에러가 SERIALIZABLE이 아닌 REPEATABLE READ에서도 난다.
+
+READ COMMITTED에서는 두 DB 모두 비슷하게 움직인다. 다른 트랜잭션이 잠근 행을 고치려 하면 커밋될 때까지 기다리고, 그 뒤 최신 버전에 WHERE 조건을 다시 적용해 여전히 맞으면 고친다. A가 R1을 true로 바꾸고 커밋하기 전에 B가 used = FALSE 조건으로 R1을 FOR UPDATE 조회하게 해 보면, 두 DB 모두 B는 A의 커밋까지 기다린 뒤 빈 결과를 받는다.
+
+## 6. 토큰 갱신을 격리 수준별로 돌려 보면
+
+1장의 갱신 로직을 그대로 두고 두 탭이 동시에 R1을 보냈다고 하자. 두 세션을 아래 순서로 실행했다. 두 트랜잭션 모두 첫 조회에서 used = false를 읽고, 먼저 시작한 A가 정상 커밋하는 상황이다.
+
+| 시점 | 트랜잭션 A | 트랜잭션 B |
+|---|---|---|
+| 0.0초 | BEGIN, SELECT used → false | |
+| 0.5초 | | BEGIN, SELECT used → false |
+| 1.0초 | UPDATE 실행, R1 행에 락을 잡음 | |
+| 1.5초 | | UPDATE 실행, A의 락을 기다림 |
+| 3.0초 | COMMIT | 대기가 풀리고 UPDATE 결과가 나옴 |
+
+UPDATE를 두 가지로 바꿔 가며 B의 결과를 기록했다. 일반 UPDATE는 WHERE token = 'R1'만 걸었고, 조건부 UPDATE는 used = FALSE 조건을 더했다.
+
+| DB, 격리 수준 | B의 일반 UPDATE | B의 조건부 UPDATE |
+|---|---|---|
+| MySQL 8.4 RC | 성공. Rows matched 1, Changed 0 | 0행. Rows matched 0 |
+| MySQL 8.4 RR | 성공. Rows matched 1, Changed 0 | 0행. Rows matched 0 |
+| PostgreSQL 18 RC | UPDATE 1 | UPDATE 0 |
+| PostgreSQL 18 RR | 40001 serialization failure | 40001 serialization failure |
+
+일반 UPDATE에서 MySQL 콘솔이 0 rows affected를 보여주는 건 이미 true인 값을 true로 바꿔 실제로 바뀐 행이 없어서다. 조건에 맞은 행은 1개다. JDBC로 실행하면 값이 다르다. MySQL Connector/J 9.1로 같은 값을 넣는 UPDATE를 실행해 보면 기본 설정에서는 executeUpdate가 1을 돌려준다. 바뀐 행 수 대신 조건에 맞은 행 수를 돌려주기 때문이다. 접속 URL에 useAffectedRows=true를 붙이면 콘솔과 같은 0이 나온다. 같은 쿼리라도 드라이버 설정에 따라 영향받은 행 수가 달라지니, 조건부 UPDATE의 결과로 판단하는 코드는 이 설정을 함께 확인해야 한다. 어느 쪽이든 1장의 로직은 SELECT 결과로 이미 판단을 끝냈기 때문에 B도 R2'를 발급한다. MySQL RC와 RR, PostgreSQL RC에서 중복 발급이 일어난다. PostgreSQL RR은 중복 발급을 막지만 사용자는 에러를 받는다.
+
+문제는 SELECT로 읽은 값을 보고 판단한 뒤 UPDATE를 하는 데 있다. 판단한 시점과 고치는 시점 사이에 다른 트랜잭션이 끼어든다. 가장 간단한 해결은 판단을 UPDATE의 조건에 넣는 것이다.
+
+```sql
+UPDATE refresh_token SET used = TRUE WHERE token = 'R1' AND used = FALSE;
+-- 1: 사용되지 않은 토큰을 내가 사용 처리했다
+-- 0: 조건에 맞는 토큰이 없다
+```
+
+0행이 나오는 이유는 여럿이다. 이미 쓴 토큰일 수도 있고, 존재하지 않거나 삭제된 토큰일 수도 있다. R1이 존재한다는 전제에서는 다른 트랜잭션이 먼저 사용 처리했다는 뜻이다. 실제 코드에서는 토큰이 없는 경우와 이미 쓴 경우를 따로 구분해야 한다.
+
+InnoDB는 UPDATE를 current read로 처리하니 RC든 RR이든 B는 기다린 뒤 최신 값 used = true를 보고 0행을 고친다. PostgreSQL RC도 기다린 뒤 조건을 다시 확인해 0행을 고친다. PostgreSQL RR에서는 조건부 UPDATE여도 serialization failure가 난다.
+
+그런데 0행이 나왔다고 바로 탈취로 판정하면 정상 사용자가 패밀리를 잃는다. 같은 기기의 탭 두 개가 보낸 정상 요청일 수 있기 때문이다. 두 번째 요청에는 첫 번째 요청이 발급한 R2를 돌려주거나, 짧은 유예 시간 안의 재사용은 탈취로 보지 않는 식의 판단을 생각해 볼 수 있다.
+
+다만 서버는 정상적인 중복 요청과 탈취된 토큰의 재사용을 완벽하게 구별할 수 없다. OAuth 2.0 보안 모범 사례인 [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)도 이 구별이 불가능하다는 점을 들어, 회전된 토큰의 재사용을 탐지하면 활성 리프레시 토큰을 폐기하는 방식을 제시한다. 유예 시간을 두거나 이전 갱신 결과를 재사용하는 방식은 사용자 편의와 재사용 탐지의 보안 강도 사이의 절충이고, 별도의 정책 설계가 필요하다. 마지막 글에서 패밀리 단위 락으로 요청을 순서대로 처리하는 방법을 다루는데, 요청을 직렬화하는 문제와 요청이 정당한지 판단하는 문제는 그때도 따로 봐야 한다.
+
+## 7. SERIALIZABLE과 Serialization Failure
+
+조건부 UPDATE로 해결되지 않는 경우도 있다. 회원 한 명이 동시에 로그인할 수 있는 기기를 다섯 대로 제한한다고 하자.
+
+```sql
+SELECT COUNT(*) FROM token_family WHERE member_id = 7 AND revoked = FALSE;  -- 4
+-- 5 미만이면 새 패밀리 생성
+INSERT INTO token_family (id, member_id) VALUES (101, 7);
+```
+
+두 기기에서 동시에 로그인하면 두 트랜잭션이 모두 4를 보고 각자 INSERT 한다. 패밀리가 여섯 개가 된다. 6장과 같은 순서로 두 세션을 돌려 보면 MySQL 8.4와 PostgreSQL 18의 REPEATABLE READ에서 모두 최종 개수가 6이었다. 두 트랜잭션은 같은 행을 고치지 않았으니 행 락끼리 부딪힐 일이 없다. 각자 읽은 결과를 근거로 서로 다른 행을 썼고, 합쳐 놓고 보니 규칙이 깨졌다. 이런 이상 현상을 write skew라고 부른다. REPEATABLE READ는 두 DB 모두에서 이걸 막지 못한다. 막으려면 SERIALIZABLE을 쓰거나, 적절한 락을 걸거나, 데이터 모델에 제약을 두는 방법이 있다.
+
+SERIALIZABLE에서는 두 DB 모두 최종 개수가 5였다. 다만 막는 방식이 다르다.
+
+InnoDB는 SERIALIZABLE에서 autocommit이 꺼진 트랜잭션의 일반 SELECT를 SELECT ... FOR SHARE로 바꾼다. COUNT가 훑은 범위에 공유 next-key lock이 걸린다. 두 트랜잭션이 모두 공유 락을 잡은 뒤 각자 INSERT 하려 하면 상대의 락을 기다리게 되고, InnoDB가 데드락으로 감지해 한쪽을 롤백한다. 실험에서는 나중에 시작한 B가 1213 에러로 롤백됐고, SQLSTATE는 역시 40001이었다. 읽기도 락을 잡으니 읽기와 쓰기 사이의 경합이 늘어날 수 있다.
+
+PostgreSQL은 SSI, Serializable Snapshot Isolation으로 처리한다. 일반 읽기는 읽기와 쓰기가 서로를 막지 않는 방식으로 스냅샷을 읽고, 누구도 기다리게 하지 않는 predicate lock으로 읽기와 쓰기 사이의 의존성을 추적한다. 직렬 실행으로 설명할 수 없는 결과로 이어질 수 있는 의존성 구조를 발견하면 관련 트랜잭션 중 하나를 실패시킨다. 실제로 이상 현상이 생기지 않을 상황에서도 보수적으로 실패시킬 수 있고, 실패하는 시점이 커밋으로 정해져 있지도 않다.
+
+실험에서는 먼저 시작한 A가 INSERT까지 성공한 뒤 COMMIT에서 실패했다.
+
+```text
+ERROR:  could not serialize access due to read/write dependencies among transactions
+```
+
+어느 쪽이든 애플리케이션이 재시도해야 한다. 트랜잭션 전체를 처음부터 다시 실행해야 하고, 실패한 문장만 다시 실행해서는 안 된다. 아래 예시는 바깥 트랜잭션이 없는 곳에서 호출한다고 가정한다. TransactionTemplate의 기본 전파 속성은 REQUIRED라서 바깥 트랜잭션이 있으면 거기에 참여해 버리고, 그러면 재시도마다 새 트랜잭션이 열리지 않는다.
+
+```kotlin
+fun <T> retryOnConcurrencyFailure(maxAttempts: Int = 3, block: () -> T): T {
+    check(!TransactionSynchronizationManager.isActualTransactionActive()) {
+        "바깥 트랜잭션 안에서는 재시도할 수 없다"
+    }
+    var attempt = 1
+    while (true) {
+        try {
+            return transactionTemplate.execute { block() }!!  // 시도마다 새 트랜잭션
+        } catch (e: ConcurrencyFailureException) {          // 데드락(1213), 직렬화 실패(40001) 등
+            if (attempt >= maxAttempts) throw e
+            Thread.sleep(50L * attempt + Random.nextLong(50)) // 바로 다시 부딪히지 않게 간격을 둔다
+            attempt++
+        }
+    }
+}
+```
+
+ConcurrencyFailureException은 데드락과 직렬화 실패 말고도 낙관적 락 실패 같은 다른 동시성 예외를 함께 포함한다. 실제 구현에서는 재시도할 예외의 범위와 backoff 정책을 서비스에 맞게 정해야 한다.
+
+재시도 안에서 외부 API를 호출했다면 그 호출도 다시 나간다. 재시도할 트랜잭션 안에는 DB 작업만 두는 게 안전하다.
+
+## 8. 그래서 무엇을 고르나
+
+대부분의 서비스는 기본값을 그대로 쓴다. MySQL이면 REPEATABLE READ, PostgreSQL이면 READ COMMITTED다. 시스템 전체의 격리 수준을 SERIALIZABLE로 올리는 경우는 드물다. 대신 동시성 문제가 생기는 지점만 골라 따로 막는다.
+
+| 문제 | 대응 |
+|---|---|
+| 읽고 판단한 뒤 같은 행을 고친다 | 판단을 UPDATE 조건에 넣는다. 또는 SELECT ... FOR UPDATE로 먼저 잠근다 |
+| 읽은 결과를 근거로 다른 행을 쓴다 | 그 결과를 대표하는 행을 잠그거나, 잠글 행이 없으면 Advisory Lock을 쓰거나, 그 트랜잭션만 SERIALIZABLE로 돌리고 재시도한다 |
+| 동시 요청을 순서대로 처리해야 판단할 수 있다 | 처리 단위를 정해 그 단위로 잠근다 |
+
+어떤 방법을 쓰든 같은 트랜잭션 안에서 락을 잡은 뒤에 읽은 값이 무엇인지 알아야 한다. InnoDB RR에서 락을 잡기 전에 일반 SELECT로 읽어 둔 값은 스냅샷 값이고, 락을 잡은 뒤 FOR UPDATE로 다시 읽어야 최신 값이다. PostgreSQL RC는 문장마다 스냅샷을 새로 찍으니 락을 잡은 뒤의 일반 SELECT도 최신 커밋 값을 본다.
+
+## 마무리
+
+같은 SELECT라도 격리 수준과 DB에 따라 보이는 값이 다르다. READ COMMITTED는 문장마다, REPEATABLE READ는 트랜잭션에서 한 번 스냅샷을 찍고 그 시점은 DB마다 조금 다르다. REPEATABLE READ에서 행을 고치거나 잠글 때 InnoDB는 최신 버전을 읽고 PostgreSQL은 에러를 낸다. 읽은 결과로 다른 행을 쓰는 write skew는 SERIALIZABLE이나 적절한 락, 제약 조건 설계로 막을 수 있고, SERIALIZABLE을 쓰면 재시도가 따라온다.
+
+JPA를 쓰면 여기에 한 겹이 더 얹힌다. 영속성 컨텍스트는 한 번 읽은 엔티티를 들고 있어서, DB가 새 값을 보여줘도 애플리케이션은 옛 값을 볼 수 있다. 다음 글에서 이 차이를 다룬다.
+
+## 참고
+
+- [MySQL 8.0 Reference Manual, Transaction Isolation Levels](https://dev.mysql.com/doc/refman/8.0/en/innodb-transaction-isolation-levels.html)
+- [MySQL 8.0 Reference Manual, Consistent Nonlocking Reads](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html)
+- [PostgreSQL Documentation, Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
+- [PostgreSQL Wiki, Serializable Snapshot Isolation](https://wiki.postgresql.org/wiki/SSI)
+- [RFC 9700, Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700)
